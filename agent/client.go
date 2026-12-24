@@ -78,7 +78,11 @@ func Wait(ctx context.Context, d transport.Dialer) (*Client, error) {
 		}
 		select {
 		case <-ctx.Done():
-			return nil, fmt.Errorf("%w (last error: %w)", ctx.Err(), last)
+			hint := ""
+			if d.Kind() == transport.VirtioSerial {
+				hint = "; this channel carries one connection at a time, another one may be open"
+			}
+			return nil, fmt.Errorf("%w (last error: %w%s)", ctx.Err(), last, hint)
 		case <-time.After(time.Second):
 		}
 	}

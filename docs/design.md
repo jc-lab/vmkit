@@ -1,0 +1,67 @@
+# Design
+
+## Layers
+
+```
+cmd/vmkit                      command line
+deploy   winpe (session)       work that spans host and guest
+vm       agent                 a machine from outside / from inside
+hyperv, qemu    transport      backends / channels
+disk  wim  iso                 files, without a machine
+```
+
+Everything above `vm` uses only its interfaces. A new hypervisor implements
+`vm.Host` and `vm.Machine`, and returns a `transport.Dialer` for the agent.
+Things that not every hypervisor has (screen, keyboard, guest information) are
+separate interfaces, and `Host.Capabilities` tells at run time what works.
+
+## Agent protocol
+
+```
+channel      hvsock, vsock, virtio-serial
+link         frames with checksum and a session number
+yamux        many streams
+stream       one request: a JSON header, then chunks
+```
+
+A virtio-serial port is a pipe that survives both ends. When a host program dies
+in the middle of a message, the next one finds the rest of it in the pipe.
+`internal/link` finds the start of its own session in such data and drops the
+rest. It is used on all channels, to have one code path.
+
+Commands run in a job object. When the client goes away, the command and its
+children are stopped.
+
+## Hyper-V
+
+Changes use the Hyper-V PowerShell module, each in a new process. The module
+caches objects for the life of a process and then shows old data, for example no
+snapshots right after one was created. State, screen and keys use WMI in a
+process that stays open, because they are asked for often. Values are passed as
+JSON, never as text of a script.
+
+## QEMU
+
+vmkit starts QEMU itself. A machine is a directory with `vm.json`, disks, UEFI
+variables, TPM state and sockets.
+
+A snapshot freezes the disk files and puts a qcow2 file on top of each. It copies
+the UEFI variables and the TPM state, so BitLocker and boot entries match the
+disk. Deleting a snapshot merges files that no other snapshot needs. Snapshots
+need a machine that is off.
+
+Disks are on SATA and the network card is an e1000e by default, because Windows
+and PE have drivers for them.
+
+## Windows PE as the tool box
+
+`bcdboot`, `dism` and the registry are used in PE inside the machine, not
+reimplemented on the host. That gives the same result from Windows and Linux
+hosts, with the versions that belong to the Windows that is installed.
+
+PE is on an ISO, so it is read-only, needs no changes to the machine's disks and
+works the same way with all hypervisors.
+
+The boot.wim is edited in place: new files and metadata are appended
+uncompressed, and the lookup table is replaced. Nothing is mounted, and it takes
+about a second.

@@ -30,6 +30,7 @@ type app struct {
 	json      bool
 	timeout   time.Duration
 	transport string
+	ntfs      string
 	host      vm.Host
 }
 
@@ -104,6 +105,7 @@ func (a *app) root() *cobra.Command {
 	f.StringVar(&a.transport, "transport", "", "channel to the agent: hvsock, vsock or virtio-serial")
 	c.AddCommand(a.vmCommands()...)
 	c.AddCommand(a.guestCommands()...)
+	c.AddCommand(a.peCommand(), a.installCommand(), a.imagesCommand(), a.agentCommand(), a.diskCommand())
 	return c
 }
 
