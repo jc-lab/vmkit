@@ -29,6 +29,15 @@ in the middle of a message, the next one finds the rest of it in the pipe.
 `internal/link` finds the start of its own session in such data and drops the
 rest. It is used on all channels, to have one code path.
 
+QEMU (8.2 and 11.2 at least) loses a write of the guest that is under way when
+the host closes the socket of a virtio-serial port, and the Windows driver can
+neither complete nor cancel it then. Therefore the host says goodbye and closes
+only after the guest answered that it writes no more. When the host program is
+killed, the guest notices at the next connection that it cannot write, leaves the
+lost write alone and goes on with the same open file. This takes about 3 seconds.
+Each lost write occupies one of the 128 entries of the driver's queue until the
+guest restarts, and the agent's process cannot end completely before that.
+
 Commands run in a job object. When the client goes away, the command and its
 children are stopped.
 

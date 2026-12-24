@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"io"
 	"sync"
-	"time"
 	"unsafe"
 
 	"github.com/Microsoft/go-winio"
@@ -73,59 +72,35 @@ func listenSerial(name string) (Listener, error) {
 		return nil, err
 	}
 	return newPortListener(func() (io.ReadWriteCloser, error) {
-		h, err := windows.CreateFile(path, windows.GENERIC_READ|windows.GENERIC_WRITE, 0, nil,
-			windows.OPEN_EXISTING, windows.FILE_ATTRIBUTE_NORMAL|windows.FILE_FLAG_OVERLAPPED, 0)
-		if err != nil {
-			return nil, fmt.Errorf("virtio-serial port %s: %w", name, err)
+		keptPorts.Lock()
+		defer keptPorts.Unlock()
+		p := keptPorts.m[name]
+		if p == nil {
+			h, err := windows.CreateFile(path, windows.GENERIC_READ|windows.GENERIC_WRITE, 0, nil,
+				windows.OPEN_EXISTING, windows.FILE_ATTRIBUTE_NORMAL|windows.FILE_FLAG_OVERLAPPED, 0)
+			if err != nil {
+				return nil, fmt.Errorf("virtio-serial port %s: %w", name, err)
+			}
+			f, err := winio.NewOpenFile(h)
+			if err != nil {
+				windows.CloseHandle(h)
+				return nil, err
+			}
+			p = &portFile{f: f.(overlapped)}
 		}
-		f, err := winio.NewOpenFile(h)
-		if err != nil {
-			windows.CloseHandle(h)
-			return nil, err
-		}
-		return &serialPort{f: f}, nil
+		return newPortConn(p, func(p *portFile) {
+			keptPorts.Lock()
+			defer keptPorts.Unlock()
+			keptPorts.m[name] = p
+		}), nil
 	})
 }
 
-// serialPort hides that the driver completes reads empty or with an error
-// while no host is connected.
-type serialPort struct {
-	f    io.ReadWriteCloser
-	once sync.Once
-	shut bool
-	mu   sync.Mutex
-}
-
-func (p *serialPort) closed() bool { p.mu.Lock(); defer p.mu.Unlock(); return p.shut }
-
-func (p *serialPort) Read(b []byte) (int, error) {
-	fails := 0
-	for {
-		n, err := p.f.Read(b)
-		if n > 0 {
-			return n, nil
-		}
-		if p.closed() {
-			return 0, io.EOF
-		}
-		if err != nil && err != io.EOF {
-			if fails++; fails > 50 {
-				return 0, err
-			}
-		}
-		time.Sleep(100 * time.Millisecond)
-	}
-}
-
-func (p *serialPort) Write(b []byte) (int, error) { return p.f.Write(b) }
-
-func (p *serialPort) Close() (err error) {
-	p.mu.Lock()
-	p.shut = true
-	p.mu.Unlock()
-	p.once.Do(func() { err = p.f.Close() })
-	return err
-}
+// keptPorts are files of ports that cannot be closed, see portFile.
+var keptPorts = struct {
+	sync.Mutex
+	m map[string]*portFile
+}{m: map[string]*portFile{}}
 
 // ---- vsock (viosock driver) ----
 

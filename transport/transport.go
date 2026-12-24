@@ -15,6 +15,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"sync"
 )
 
 // Kind names a channel.
@@ -144,21 +145,21 @@ func (l *portListener) Accept() (io.ReadWriteCloser, error) {
 		l.free <- struct{}{}
 		return nil, err
 	}
-	return &portConn{ReadWriteCloser: c, l: l}, nil
+	return &portUse{ReadWriteCloser: c, l: l}, nil
 }
 
 func (l *portListener) Close() error { close(l.stop); return nil }
 
-type portConn struct {
+type portUse struct {
 	io.ReadWriteCloser
-	l *portListener
+	l    *portListener
+	once sync.Once
 }
 
-func (c *portConn) Close() error {
-	err := c.ReadWriteCloser.Close()
-	select {
-	case c.l.free <- struct{}{}:
-	default:
-	}
+func (c *portUse) Close() (err error) {
+	c.once.Do(func() {
+		err = c.ReadWriteCloser.Close()
+		c.l.free <- struct{}{}
+	})
 	return err
 }
