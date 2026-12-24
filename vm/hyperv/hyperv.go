@@ -1,7 +1,13 @@
 //go:build windows
 
 // Package hyperv is the backend for Hyper-V on this computer. It needs
-// administrator rights and the Hyper-V PowerShell module.
+// administrator rights. The Hyper-V PowerShell module is not needed.
+//
+// Spec.Options:
+//
+//   - generation: "2" (default, UEFI) or "1" (BIOS; disks and CDs are on IDE);
+//   - dir: the directory for the machine's files. It may exist and have files
+//     in it. Machine.Delete leaves all disks in it.
 package hyperv
 
 import (
@@ -12,10 +18,14 @@ import (
 	"fmt"
 	"image"
 	"image/color"
+	"os"
+	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/jc-lab/vmkit/disk"
 	"github.com/jc-lab/vmkit/transport"
 	"github.com/jc-lab/vmkit/vm"
 )
@@ -40,13 +50,13 @@ var _ vm.Host = (*Host)(nil)
 // New connects to Hyper-V.
 func New(cfg Config) (*Host, error) { return &Host{cfg: cfg}, nil }
 
-func (h *Host) take(fresh bool) (*session, error) {
+func (h *Host) take() (*session, error) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	if h.closed {
 		return nil, errors.New("the host is closed")
 	}
-	if n := len(h.idle); n > 0 && !fresh {
+	if n := len(h.idle); n > 0 {
 		s := h.idle[n-1]
 		h.idle = h.idle[:n-1]
 		return s, nil
@@ -94,12 +104,19 @@ type rawInfo struct {
 	ID, Name, Notes                 string
 	State, CPUs, Memory, Generation int
 	Uptime                          float64
+	Heartbeat, Snapshot             string
 }
 
 func (r rawInfo) info() vm.Info {
 	i := vm.Info{ID: r.ID, Name: r.Name, CPUs: r.CPUs, MemoryMB: r.Memory, State: vm.Unknown,
 		Managed: strings.Contains(r.Notes, marker), Uptime: time.Duration(r.Uptime) * time.Second,
 		Details: map[string]string{"generation": fmt.Sprint(r.Generation)}}
+	if r.Heartbeat != "" && r.State != 3 {
+		i.Details["heartbeat"] = r.Heartbeat
+	}
+	if r.Snapshot != "" {
+		i.Details["snapshot"] = r.Snapshot
+	}
 	switch r.State { // Msvm_ComputerSystem.EnabledState
 	case 2:
 		i.State = vm.Running
@@ -152,68 +169,148 @@ func (h *Host) Get(ctx context.Context, name string) (vm.Machine, error) {
 	return nil, fmt.Errorf("%d machines are named %q; use the ID", len(hit), name)
 }
 
-const addDrive = `
-function Add-Drive($vm,$d,$dir) {
-  if ($d.kind -eq 'cdrom') {
-    $free=@(Get-VMDvdDrive -VM $vm | Where-Object { !$_.Path })
-    if ($free) { if ($d.path) { Set-VMDvdDrive -VMDvdDrive $free[0] -Path $d.path }; $n=$free[0] }
-    elseif ($d.path) { $n=Add-VMDvdDrive -VM $vm -Path $d.path -Passthru }
-    else { $n=Add-VMDvdDrive -VM $vm -Passthru }
-    $p=$d.path
-  } else {
-    $p=$d.path
-    if ($d.size -or $d.parent) {
-      if (!$p) { for ($i=0; Test-Path -LiteralPath ($p=Join-Path $dir "disk$i.vhdx"); $i++) {} }
-      if (Test-Path -LiteralPath $p) { throw "$p already exists" }
-      $null=New-Item -ItemType Directory -Force -Path (Split-Path $p)
-      if ($d.parent -and $d.size) { throw 'a disk with a parent takes the size of its parent' }
-      if ($d.parent) { $null=New-VHD -Path $p -ParentPath $d.parent -Differencing }
-      else { $null=New-VHD -Path $p -SizeBytes ([uint64]$d.size) -Dynamic }
-    }
-    $n=Add-VMHardDiskDrive -VM $vm -Path $p -ControllerType SCSI -Passthru
-  }
-  [pscustomobject]@{ id="scsi:$($n.ControllerNumber):$($n.ControllerLocation)"; kind=$d.kind; path="$p" }
-}`
+// place makes the paths of a drive absolute, because Hyper-V does not know this
+// process's directory, and creates the disk if it is a new one.
+func place(ctx context.Context, dir string, d *vm.DriveSpec) (created string, err error) {
+	if d.Path == "" && d.Creates() {
+		for i := 0; d.Path == "" || exists(d.Path); i++ {
+			d.Path = filepath.Join(dir, fmt.Sprintf("disk%d.vhdx", i))
+		}
+	}
+	if d.Path == "" {
+		return "", nil
+	}
+	if d.Path, err = filepath.Abs(d.Path); err != nil || !d.Creates() {
+		return "", err
+	}
+	if err := os.MkdirAll(filepath.Dir(d.Path), 0o755); err != nil {
+		return "", err
+	}
+	return d.Path, disk.Create(ctx, d.Path, disk.CreateOptions{Size: d.Size, Parent: d.Parent})
+}
 
-func (h *Host) Create(ctx context.Context, s vm.Spec) (vm.Machine, error) {
+func exists(path string) bool {
+	_, err := os.Lstat(path)
+	return !errors.Is(err, os.ErrNotExist)
+}
+
+func (h *Host) Create(ctx context.Context, s vm.Spec) (_ vm.Machine, err error) {
 	if err := s.Normalize(); err != nil {
 		return nil, err
 	}
-	for k := range s.Options {
-		return nil, fmt.Errorf("option %q: %w", k, vm.ErrNotSupported)
+	defer func() {
+		if err != nil {
+			err = fmt.Errorf("create %s: %w", s.Name, err)
+		}
+	}()
+	dir, notes, gen := "", marker, 2
+	for k, v := range s.Options {
+		switch {
+		case k == "dir" && v != "":
+			if dir, err = filepath.Abs(v); err != nil {
+				return nil, err
+			}
+		case k == "generation" && (v == "1" || v == "2"):
+			gen = int(v[0] - '0')
+		default:
+			return nil, fmt.Errorf("option %s=%s: %w", k, v, vm.ErrNotSupported)
+		}
+	}
+	if gen == 1 && (s.TPM || s.SecureBoot) {
+		return nil, fmt.Errorf("a TPM or Secure Boot in generation 1: %w", vm.ErrNotSupported)
 	}
 	for _, k := range s.Transports {
 		if k != transport.HVSock {
 			return nil, fmt.Errorf("transport %s: %w", k, vm.ErrNotSupported)
 		}
 	}
-	out, err := module[string](ctx, h, addDrive+`
-$s=$a.spec
-if (@(Get-VM | Where-Object Name -eq $s.name)) { throw "a machine named $($s.name) already exists" }
-$base=$a.dir; if (!$base) { $base=(Get-VMHost).VirtualMachinePath }
-$dir=Join-Path $base $s.name
-if ((Test-Path -LiteralPath $dir) -and @(Get-ChildItem -LiteralPath $dir -Force)) { throw "$dir exists and is not empty" }
-$vm=New-VM -Name $s.name -Generation 2 -MemoryStartupBytes ([int64]$s.memoryMB*1MB) -NoVHD -Path $base
-try {
-  Set-VM -VM $vm -Notes ($a.marker+$dir) -ProcessorCount $s.cpus -StaticMemory -AutomaticCheckpointsEnabled $false -CheckpointType Standard -AutomaticStartAction Nothing -AutomaticStopAction ShutDown
-  Get-VMNetworkAdapter -VM $vm | Remove-VMNetworkAdapter
-  if ($s.network) {
-    Add-VMNetworkAdapter -VM $vm -SwitchName $s.network
-    if ($s.mac) { Get-VMNetworkAdapter -VM $vm | Set-VMNetworkAdapter -StaticMacAddress ($s.mac -replace '[:-]','') }
-  }
-  if ($s.secureBoot) { Set-VMFirmware -VM $vm -EnableSecureBoot On -SecureBootTemplate MicrosoftWindows } else { Set-VMFirmware -VM $vm -EnableSecureBoot Off }
-  if ($s.tpm) { Set-VMKeyProtector -VM $vm -NewLocalKeyProtector; Enable-VMTPM -VM $vm }
-  if ($s.nested) { Set-VMProcessor -VM $vm -ExposeVirtualizationExtensions $true }
-  foreach ($d in @($s.drives)) { if ($d) { $null=Add-Drive $vm $d $dir } }
-  $order=@(@(Get-VMHardDiskDrive -VM $vm)+@(Get-VMDvdDrive -VM $vm) | Where-Object { $_ } | Sort-Object ControllerNumber,ControllerLocation)
-  if ($order) { Set-VMFirmware -VM $vm -BootOrder $order }
-} catch { $e=$_; try { Remove-VM -VM $vm -Force } catch {}; throw $e }
-"$($vm.Id)"`, map[string]any{"spec": s, "dir": h.cfg.StorageDir, "marker": marker})
+	all, err := h.List(ctx)
 	if err != nil {
-		return nil, fmt.Errorf("create %s: %w", s.Name, err)
+		return nil, err
+	}
+	for _, i := range all {
+		if strings.EqualFold(i.Name, s.Name) {
+			return nil, errors.New("a machine with this name already exists")
+		}
+	}
+	if dir == "" {
+		base := h.cfg.StorageDir
+		if base == "" {
+			def, err := query[string](ctx, h, `(Get-Obj Msvm_VirtualSystemManagementServiceSettingData).DefaultExternalDataRoot`, nil)
+			if err != nil || len(def) != 1 || def[0] == "" {
+				return nil, fmt.Errorf("find Hyper-V's directory: %v", err)
+			}
+			base = def[0]
+		}
+		if dir, err = filepath.Abs(filepath.Join(base, s.Name)); err != nil {
+			return nil, err
+		}
+		if l, err := os.ReadDir(dir); err == nil && len(l) > 0 {
+			return nil, fmt.Errorf("%s exists and is not empty", dir)
+		}
+		notes += dir
+	}
+	s.Drives = slices.Clone(s.Drives)
+	var created []string
+	defer func() {
+		if err != nil {
+			for _, p := range append(created, dir) { // the directory goes only if it is empty
+				os.Remove(p)
+			}
+		}
+	}()
+	for i := range s.Drives {
+		p, err := place(ctx, dir, &s.Drives[i])
+		if err != nil {
+			return nil, err
+		}
+		if p != "" {
+			created = append(created, p)
+		}
+	}
+	out, err := query[string](ctx, h, `
+$s=$a.spec; $svc=Get-Svc Msvm_VirtualSystemManagementService
+$n=([wmiclass]"$($ns):Msvm_VirtualSystemSettingData").CreateInstance()
+$n.ElementName=$s.name; $n.VirtualSystemSubType="Microsoft:Hyper-V:SubType:$($a.gen)"; $n.Notes=[string[]]@($a.notes)
+$n.ConfigurationDataRoot=$a.dir; $n.SnapshotDataRoot=$a.dir; $n.SwapFileDataRoot=$a.dir
+$n.AutomaticStartupAction=2; $n.AutomaticShutdownAction=4 # none, shut down
+$n.AutomaticSnapshotsEnabled=$false; $n.UserSnapshotType=5 # standard
+if ($a.gen -eq 2) { $n.SecureBootEnabled=[bool]$s.secureBoot; if ($s.secureBoot) { $n.SecureBootTemplateId='1734c6e8-3154-4dda-ba5f-a874cc483422' } } # MicrosoftWindows
+$cs=[wmi](Invoke-Job $svc DefineSystem @{SystemSettings=$n.GetText(1)}).ResultingSystem
+try {
+  $set=Find-Set $cs.Name
+  $m=@($set.GetRelated('Msvm_MemorySettingData'))[0]; $m.DynamicMemoryEnabled=$false
+  $m.VirtualQuantity=$m.Reservation=$m.Limit=[uint64]$s.memoryMB; Set-Device $m
+  $c=@($set.GetRelated('Msvm_ProcessorSettingData'))[0]; $c.VirtualQuantity=[uint64]$s.cpus
+  if ($s.nested) { $c.ExposeVirtualizationExtensions=$true }; Set-Device $c
+  if ($s.network) {
+    $sw=@(Get-Obj Msvm_VirtualEthernetSwitch | Where-Object ElementName -eq $s.network)[0]; if (!$sw) { throw "there is no virtual switch $($s.network)" }
+    $p=New-Device Msvm_SyntheticEthernetPortSettingData 'Synthetic Ethernet Port'
+    $p.VirtualSystemIdentifiers=[string[]]@("{$([guid]::NewGuid())}")
+    if ($s.mac) { $p.StaticMacAddress=$true; $p.Address=$s.mac -replace '[:-]','' }
+    $p=Add-Device $set $p
+    $e=New-Device Msvm_EthernetPortAllocationSettingData 'Ethernet Connection'
+    $e.Parent=$p.__PATH; $e.HostResource=[string[]]@($sw.__PATH); $null=Add-Device $set $e
+  }
+  if ($a.gen -eq 2) { $null=Add-Device $set (New-Device Msvm_ResourceAllocationSettingData 'Synthetic SCSI Controller') }
+  if ($s.tpm) {
+    $g=Get-HgsGuardian -Name UntrustedGuardian -ErrorAction SilentlyContinue
+    if (!$g) { $g=New-HgsGuardian -Name UntrustedGuardian -GenerateCertificates }
+    $key=(New-HgsKeyProtector -Owner $g -AllowUntrustedRoot).RawData
+    $sec=Get-Svc Msvm_SecurityService
+    $null=Invoke-Job $sec SetKeyProtector @{SecuritySettingData=@($set.GetRelated('Msvm_SecuritySettingData'))[0].GetText(1);KeyProtector=[byte[]]$key}
+    $t=@($set.GetRelated('Msvm_SecuritySettingData'))[0]; $t.TpmEnabled=$true
+    $null=Invoke-Job $sec ModifySecuritySettings @{SecuritySettingData=$t.GetText(1)}
+  }
+  $ids=@(foreach ($d in @($s.drives)) { if ($d) { (Add-Drive $set $d.kind $d.path).id } })
+  if ($ids -and $a.gen -eq 2) { Set-BootOrder $cs.Name $ids }
+} catch { $e=$_; try { $null=Invoke-Job $svc DestroySystem @{AffectedSystem=$cs.__PATH} } catch {}; throw $e }
+$cs.Name.ToLower()`, map[string]any{"spec": s, "dir": dir, "notes": notes, "gen": gen})
+	if err != nil {
+		return nil, err
 	}
 	if len(out) != 1 {
-		return nil, fmt.Errorf("create %s: unexpected result", s.Name)
+		return nil, errors.New("unexpected result")
 	}
 	return &Machine{h: h, id: out[0], name: s.Name}, nil
 }
@@ -229,46 +326,34 @@ var (
 	_ vm.Screenshotter = (*Machine)(nil)
 	_ vm.Keyboard      = (*Machine)(nil)
 	_ vm.GuestInfo     = (*Machine)(nil)
+	_ vm.Thumbnailer   = (*Machine)(nil)
+	_ vm.EventLog      = (*Machine)(nil)
 )
 
 func (m *Machine) ID() string   { return m.id }
 func (m *Machine) Name() string { return m.name }
 
-// script runs with $vm set; scripts that change something refuse unmanaged
-// machines.
-func script[T any](ctx context.Context, m *Machine, change bool, what, body string, args map[string]any) ([]T, error) {
-	if args == nil {
-		args = map[string]any{}
-	}
-	args["id"] = m.id
-	pre := "$vm=Find-VM $a.id\n"
-	if change {
-		pre += "if (!\"$($vm.Notes)\".Contains('" + marker + "')) { throw 'vmkit:unmanaged' }\n"
-	}
-	out, err := module[T](ctx, m.h, pre+body, args)
-	if err != nil {
-		return nil, fmt.Errorf("%s %s: %w", what, m.name, err)
-	}
-	return out, nil
-}
+// What a script needs of the machine.
+const (
+	anyway  = 0
+	change  = 1 << iota // the machine must be managed
+	running             // the machine must run
+)
 
-// wmi runs a script with $cs, the machine's Msvm_ComputerSystem.
-func wmi[T any](ctx context.Context, m *Machine, change bool, what, body string, args map[string]any) ([]T, error) {
-	i, err := m.Info(ctx)
-	if err == nil && change && !i.Managed {
-		err = vm.ErrUnmanaged
-	}
-	if err == nil && i.State != vm.Running {
-		err = vm.ErrInvalidState
-	}
+// script runs with $cs and $set of the machine.
+func script[T any](ctx context.Context, m *Machine, need int, what, body string, args map[string]any) ([]T, error) {
 	if args == nil {
 		args = map[string]any{}
 	}
 	args["id"] = m.id
-	var out []T
-	if err == nil {
-		out, err = query[T](ctx, m.h, "$cs=Find-WMI $a.id\n"+body, args)
+	pre := "$cs=Find-VM $a.id; $set=Find-Set $a.id\n"
+	if need&change != 0 {
+		pre += "if (!\"$($set.Notes)\".Contains('" + marker + "')) { throw 'vmkit:unmanaged' }\n"
 	}
+	if need&running != 0 {
+		pre += "if ($cs.EnabledState -ne 2) { throw 'vmkit:state' }\n"
+	}
+	out, err := query[T](ctx, m.h, pre+body, args)
 	if err != nil {
 		return nil, fmt.Errorf("%s %s: %w", what, m.name, err)
 	}
@@ -276,7 +361,7 @@ func wmi[T any](ctx context.Context, m *Machine, change bool, what, body string,
 }
 
 func (m *Machine) change(ctx context.Context, what, body string, args map[string]any) error {
-	_, err := script[any](ctx, m, true, what, body, args)
+	_, err := script[any](ctx, m, change, what, body, args)
 	return err
 }
 
@@ -292,18 +377,18 @@ func (m *Machine) Info(ctx context.Context) (vm.Info, error) {
 }
 
 func (m *Machine) Adopt(ctx context.Context) error {
-	_, err := script[any](ctx, m, false, "adopt",
-		"if (!\"$($vm.Notes)\".Contains($a.marker)) { Set-VM -VM $vm -Notes (\"$($vm.Notes)`n\"+$a.marker).Trim() }",
+	_, err := script[any](ctx, m, anyway, "adopt",
+		"if (!\"$($set.Notes)\".Contains($a.marker)) { $set.Notes=[string[]]@(\"$($set.Notes -join \"`n\")`n$($a.marker)\".Trim()); Set-Machine $set }",
 		map[string]any{"marker": marker})
 	return err
 }
 
 func (m *Machine) Start(ctx context.Context) error {
-	return m.change(ctx, "start", `if ($vm.State -ne 'Running') { Start-VM -VM $vm }`, nil)
+	return m.change(ctx, "start", `if ($cs.EnabledState -ne 2) { $null=Invoke-Job $cs RequestStateChange @{RequestedState=2} }`, nil)
 }
 
 func (m *Machine) Shutdown(ctx context.Context) error {
-	_, err := wmi[any](ctx, m, true, "shut down", `
+	_, err := script[any](ctx, m, change|running, "shut down", `
 $c=$cs.GetRelated('Msvm_ShutdownComponent') | Select-Object -First 1
 if (!$c) { throw 'the guest does not accept a shutdown request (integration services)' }
 $r=$c.InitiateShutdown($true,'vmkit')
@@ -312,17 +397,17 @@ if ($r.ReturnValue -notin 0,4096) { throw "the guest refused to shut down ($($r.
 }
 
 func (m *Machine) PowerOff(ctx context.Context) error {
-	return m.change(ctx, "power off", `if ($vm.State -ne 'Off') { Stop-VM -VM $vm -TurnOff -Force }`, nil)
+	return m.change(ctx, "power off", `if ($cs.EnabledState -ne 3) { $null=Invoke-Job $cs RequestStateChange @{RequestedState=3} }`, nil)
 }
 
 // Delete with disks removes the disk files in the directory that Create made
 // for the machine. Disks elsewhere and other files stay.
 func (m *Machine) Delete(ctx context.Context, disks bool) error {
 	return m.change(ctx, "delete", `
-if ($vm.State -notin 'Off','Saved') { throw 'vmkit:state' }
-$n="$($vm.Notes)"; $dir=($n.Substring($n.IndexOf($a.marker)+$a.marker.Length) -split "\r?\n")[0].Trim()
-Remove-VM -VM $vm -Force
-for ($i=0; $i -lt 600 -and @(Get-VM | Where-Object { "$($_.Id)" -eq $a.id }); $i++) { Start-Sleep -Milliseconds 500 }
+if ($cs.EnabledState -notin 3,6,32769) { throw 'vmkit:state' }
+$n="$($set.Notes -join "`+"`n"+`")"; $dir=($n.Substring($n.IndexOf($a.marker)+$a.marker.Length) -split "\r?\n")[0].Trim()
+$null=Invoke-Job (Get-Svc Msvm_VirtualSystemManagementService) DestroySystem @{AffectedSystem=$cs.__PATH}
+for ($i=0; $i -lt 600 -and (Get-Obj Msvm_ComputerSystem "Name='$($cs.Name)'"); $i++) { Start-Sleep -Milliseconds 500 }
 if ($dir -and (Test-Path -LiteralPath $dir)) {
   if ($a.disks) { Get-ChildItem -LiteralPath $dir -File | Where-Object Extension -in '.vhdx','.avhdx','.vhd','.avhd','.mrt','.rct' | ForEach-Object { Remove-Item -LiteralPath $_.FullName -Force } }
   foreach ($e in @(Get-ChildItem -LiteralPath $dir -Recurse -Directory | Sort-Object { $_.FullName.Length } -Descending)+@(Get-Item -LiteralPath $dir)) {
@@ -331,65 +416,93 @@ if ($dir -and (Test-Path -LiteralPath $dir)) {
 }
 
 func (m *Machine) Drives(ctx context.Context) ([]vm.Drive, error) {
-	return script[vm.Drive](ctx, m, false, "drives of", `
-foreach ($d in @(Get-VMHardDiskDrive -VM $vm)+@(Get-VMDvdDrive -VM $vm) | Where-Object { $_ } | Sort-Object ControllerNumber,ControllerLocation) {
-  [pscustomobject]@{ id="$("$($d.ControllerType)".ToLower() -replace '^$','scsi'):$($d.ControllerNumber):$($d.ControllerLocation)"
-    kind=$(if ($d -is [Microsoft.HyperV.PowerShell.DvdDrive]) { 'cdrom' } else { 'disk' }); path="$($d.Path)" } }`, nil)
+	return script[vm.Drive](ctx, m, anyway, "drives of", `Get-Drives $set | Select-Object id,kind,path`, nil)
 }
 
-func (m *Machine) AttachDrive(ctx context.Context, d vm.DriveSpec) (vm.Drive, error) {
+func (m *Machine) AttachDrive(ctx context.Context, d vm.DriveSpec) (_ vm.Drive, err error) {
 	if err := d.Check(); err != nil {
 		return vm.Drive{}, err
 	}
-	out, err := script[vm.Drive](ctx, m, true, "attach a drive to",
-		addDrive+"\nAdd-Drive $vm $a.drive $vm.ConfigurationLocation", map[string]any{"drive": d})
+	dir, err := script[string](ctx, m, change, "attach a drive to", `$set.ConfigurationDataRoot`, nil)
 	if err != nil {
 		return vm.Drive{}, err
 	}
-	if len(out) != 1 {
-		return vm.Drive{}, errors.New("attach drive: unexpected result")
+	if len(dir) != 1 {
+		return vm.Drive{}, errors.New("attach drive: the machine has no directory")
+	}
+	created, err := place(ctx, dir[0], &d)
+	if err != nil {
+		return vm.Drive{}, fmt.Errorf("attach a drive to %s: %w", m.name, err)
+	}
+	out, err := script[vm.Drive](ctx, m, change, "attach a drive to", `Add-Drive $set $a.drive.kind $a.drive.path`, map[string]any{"drive": d})
+	if err == nil && len(out) != 1 {
+		err = errors.New("attach drive: unexpected result")
+	}
+	if err != nil {
+		if created != "" {
+			os.Remove(created)
+		}
+		return vm.Drive{}, err
 	}
 	return out[0], nil
 }
 
+// DetachDrive leaves the empty CD drive if it cannot be removed, as from IDE
+// while the machine runs.
 func (m *Machine) DetachDrive(ctx context.Context, id string) error {
 	return m.change(ctx, "detach a drive from", `
-$d=Find-Drive $vm $a.drive
-if ($d -is [Microsoft.HyperV.PowerShell.DvdDrive]) { Remove-VMDvdDrive -VMDvdDrive $d } else { Remove-VMHardDiskDrive -VMHardDiskDrive $d }`,
-		map[string]any{"drive": id})
+$d=Find-Drive $set $a.drive
+if ($d.medium) { Remove-Device $d.medium }
+try { Remove-Device $d.drive } catch { if ($d.kind -ne 'cdrom') { throw } }`, map[string]any{"drive": id})
 }
 
 func (m *Machine) SetBootOrder(ctx context.Context, ids ...string) error {
 	return m.change(ctx, "set the boot order of", `
-if ($vm.State -ne 'Off') { throw 'vmkit:state' }
-$first=@($a.ids | ForEach-Object { Find-Drive $vm $_ })
-$rest=@((Get-VMFirmware -VM $vm).BootOrder | Where-Object { !($_.BootType -eq 'Drive' -and "scsi:$($_.Device.ControllerNumber):$($_.Device.ControllerLocation)" -in $a.ids) })
-Set-VMFirmware -VM $vm -BootOrder ($first+$rest)`, map[string]any{"ids": ids})
+if ($cs.EnabledState -ne 3) { throw 'vmkit:state' }
+if ($set.VirtualSystemSubType -like '*:1') { throw 'vmkit:unsupported' }
+Set-BootOrder $a.id $a.ids`, map[string]any{"ids": ids})
 }
 
 func (m *Machine) Snapshots(ctx context.Context) ([]vm.Snapshot, error) {
-	return script[vm.Snapshot](ctx, m, false, "snapshots of", `
-foreach ($s in Get-VMSnapshot -VM $vm | Sort-Object CreationTime) {
-  [pscustomobject]@{ id="$($s.Id)"; name=$s.Name; parent="$($s.ParentSnapshotId)"; created=$s.CreationTime.ToUniversalTime().ToString('o'); current=("$($s.Id)" -eq "$($vm.ParentSnapshotId)") } }`, nil)
+	return script[vm.Snapshot](ctx, m, anyway, "snapshots of", `
+$cur=Get-ID $set.Parent
+foreach ($s in Get-Obj Msvm_VirtualSystemSettingData "VirtualSystemIdentifier='$($cs.Name)' AND VirtualSystemType='Microsoft:Hyper-V:Snapshot:Realized'" | Sort-Object CreationTime) {
+  $id=$s.InstanceID.Replace('Microsoft:','').ToLower()
+  [pscustomobject]@{ id=$id; name=$s.ElementName; parent=(Get-ID $s.Parent); created=[Management.ManagementDateTimeConverter]::ToDateTime($s.CreationTime).ToUniversalTime().ToString('o')
+    current=($id -eq $cur); disks=[string[]]@(Get-Drives $s | Where-Object { $_.kind -eq 'disk' -and $_.path } | ForEach-Object path) } }`, nil)
 }
 
 func (m *Machine) CreateSnapshot(ctx context.Context, name string) (vm.Snapshot, error) {
 	if name == "" {
 		return vm.Snapshot{}, errors.New("a snapshot needs a name")
 	}
-	if err := m.change(ctx, "snapshot", `
-if (@(Get-VMSnapshot -VM $vm | Where-Object Name -eq $a.name)) { throw "a snapshot named $($a.name) already exists" }
-Checkpoint-VM -VM $vm -SnapshotName $a.name`, map[string]any{"name": name}); err != nil {
-		return vm.Snapshot{}, err
-	}
 	list, err := m.Snapshots(ctx)
 	if err != nil {
 		return vm.Snapshot{}, err
 	}
-	return vm.FindSnapshot(list, name)
+	if err := vm.FreeSnapshotName(list, name); err != nil {
+		return vm.Snapshot{}, fmt.Errorf("snapshot %s: %w", m.name, err)
+	}
+	// Type 2 is a full snapshot. It becomes the parent of the machine.
+	id, err := script[string](ctx, m, change, "snapshot", `
+$null=Invoke-Job (Get-Svc Msvm_VirtualSystemSnapshotService) CreateSnapshot @{AffectedSystem=$cs.__PATH;SnapshotType=2}
+$id=Get-ID (Find-Set $a.id).Parent
+if (!$id -or $id -eq (Get-ID $set.Parent)) { throw 'the new snapshot was not found' }
+$s=Find-Set $id; $s.ElementName=$a.name; Set-Machine $s; $id`, map[string]any{"name": name})
+	if err != nil {
+		return vm.Snapshot{}, err
+	}
+	if len(id) != 1 {
+		return vm.Snapshot{}, errors.New("snapshot: unexpected result")
+	}
+	if list, err = m.Snapshots(ctx); err != nil {
+		return vm.Snapshot{}, err
+	}
+	return vm.FindSnapshot(list, id[0])
 }
 
-func (m *Machine) onSnapshot(ctx context.Context, what, name, body string) error {
+// onSnapshot runs with $s, the snapshot, and $svc, the snapshot service.
+func (m *Machine) onSnapshot(ctx context.Context, what, name, body string, args map[string]any) error {
 	list, err := m.Snapshots(ctx)
 	if err != nil {
 		return err
@@ -398,22 +511,38 @@ func (m *Machine) onSnapshot(ctx context.Context, what, name, body string) error
 	if err != nil {
 		return err
 	}
-	return m.change(ctx, what, `$s=@(Get-VMSnapshot -VM $vm | Where-Object { "$($_.Id)" -eq $a.snap })[0]; if (!$s) { throw 'vmkit:notfound' }`+"\n"+body,
-		map[string]any{"snap": s.ID})
+	if n, ok := args["name"].(string); ok && !strings.EqualFold(n, s.Name) {
+		if err := vm.FreeSnapshotName(list, n); err != nil {
+			return err
+		}
+	}
+	if args == nil {
+		args = map[string]any{}
+	}
+	args["snap"] = s.ID
+	return m.change(ctx, what, "$s=Find-Set $a.snap; $svc=Get-Svc Msvm_VirtualSystemSnapshotService\n"+body, args)
 }
 
+func (m *Machine) RenameSnapshot(ctx context.Context, name, newName string) error {
+	return m.onSnapshot(ctx, "rename a snapshot of", name, `$s.ElementName=$a.name; Set-Machine $s`, map[string]any{"name": newName})
+}
+
+// RevertSnapshot turns a running machine off first. Afterwards the machine is
+// off, or saved if the snapshot was taken while it ran.
 func (m *Machine) RevertSnapshot(ctx context.Context, name string) error {
-	return m.onSnapshot(ctx, "revert", name, `Restore-VMSnapshot -VMSnapshot $s -Confirm:$false`)
+	return m.onSnapshot(ctx, "revert", name, `
+if ($cs.EnabledState -ne 3) { $null=Invoke-Job $cs RequestStateChange @{RequestedState=3} }
+$null=Invoke-Job $svc ApplySnapshot @{Snapshot=$s.__PATH}`, nil)
 }
 
 // DeleteSnapshot waits for the merge, which Hyper-V does in the background,
 // so that the disk files are final afterwards.
 func (m *Machine) DeleteSnapshot(ctx context.Context, name string) error {
 	return m.onSnapshot(ctx, "delete a snapshot of", name, `
-Remove-VMSnapshot -VMSnapshot $s -Confirm:$false
+$null=Invoke-Job $svc DestroySnapshot @{AffectedSnapshot=$s.__PATH}
 Start-Sleep -Milliseconds 500
 # The second value of the status tells of work on snapshots, such as a merge.
-while (@((Find-WMI $a.id).OperationalStatus).Count -gt 1) { Start-Sleep -Milliseconds 300 }`)
+while (@((Find-VM $a.id).OperationalStatus).Count -gt 1) { Start-Sleep -Milliseconds 300 }`, nil)
 }
 
 func (m *Machine) Agent(_ context.Context, kind transport.Kind) (transport.Dialer, error) {
@@ -425,16 +554,20 @@ func (m *Machine) Agent(_ context.Context, kind transport.Kind) (transport.Diale
 
 // Screenshot reads the screen of a running machine.
 func (m *Machine) Screenshot(ctx context.Context) (image.Image, error) {
-	out, err := wmi[struct {
+	return m.Thumbnail(ctx, 0, 0)
+}
+
+// Thumbnail reads the screen, scaled by Hyper-V to a size.
+func (m *Machine) Thumbnail(ctx context.Context, width, height int) (image.Image, error) {
+	out, err := script[struct {
 		W, H int
 		Data string
-	}](ctx, m, false, "screenshot of", `
-$v=$cs.GetRelated('Msvm_VideoHead') | Where-Object CurrentHorizontalResolution | Select-Object -First 1
-$w=1024; $h=768; if ($v) { $w=[int]$v.CurrentHorizontalResolution; $h=[int]$v.CurrentVerticalResolution }
-$svc=Get-WmiObject -Namespace root\virtualization\v2 Msvm_VirtualSystemManagementService
-$r=$svc.GetVirtualSystemThumbnailImage($cs,$w,$h)
+	}](ctx, m, running, "screenshot of", `
+$w=$a.w; $h=$a.h
+if (!$w) { $w=1024; $h=768; $v=$cs.GetRelated('Msvm_VideoHead') | Where-Object CurrentHorizontalResolution | Select-Object -First 1; if ($v) { $w=[int]$v.CurrentHorizontalResolution; $h=[int]$v.CurrentVerticalResolution } }
+$r=(Get-Svc Msvm_VirtualSystemManagementService).GetVirtualSystemThumbnailImage($cs,$w,$h)
 if ($r.ReturnValue -ne 0) { throw "no screen image ($($r.ReturnValue))" }
-[pscustomobject]@{ w=$w; h=$h; data=[Convert]::ToBase64String($r.ImageData) }`, nil)
+[pscustomobject]@{ w=$w; h=$h; data=[Convert]::ToBase64String($r.ImageData) }`, map[string]any{"w": width, "h": height})
 	if err != nil {
 		return nil, err
 	}
@@ -468,7 +601,7 @@ if (!$k) { throw 'the machine has no keyboard' }
 
 // TypeText sends the text in pieces, because Hyper-V limits its length.
 func (m *Machine) TypeText(ctx context.Context, text string) error {
-	_, err := wmi[any](ctx, m, true, "type into", keyboard+`
+	_, err := script[any](ctx, m, change|running, "type into", keyboard+`
 for ($i=0; $i -lt $a.text.Length; $i+=16) {
   $r=$k.TypeText($a.text.Substring($i,[Math]::Min(16,$a.text.Length-$i))); if ($r.ReturnValue -ne 0) { throw "typing failed ($($r.ReturnValue))" }
   Start-Sleep -Milliseconds 50 }`, map[string]any{"text": strings.ReplaceAll(strings.ReplaceAll(text, "\r\n", "\n"), "\n", "\r")})
@@ -484,18 +617,19 @@ func (m *Machine) PressKeys(ctx context.Context, names ...string) error {
 	for _, k := range keys {
 		vk = append(vk, k.VK)
 	}
-	_, err = wmi[any](ctx, m, true, "press keys in", keyboard+`
+	_, err = script[any](ctx, m, change|running, "press keys in", keyboard+`
 foreach ($c in $a.keys) { $r=$k.PressKey($c); if ($r.ReturnValue -ne 0) { throw "key failed ($($r.ReturnValue))" }; Start-Sleep -Milliseconds 30 }
 $rev=@($a.keys); [array]::Reverse($rev); foreach ($c in $rev) { $null=$k.ReleaseKey($c); Start-Sleep -Milliseconds 30 }`, map[string]any{"keys": vk})
 	return err
 }
 
-// GuestInfo returns what the integration services report, such as OSVersion
-// and FullyQualifiedDomainName.
+// GuestInfo returns what the integration services report, such as OSVersion and
+// FullyQualifiedDomainName, and the values that programs in the guest publish
+// (the registry key SOFTWARE\Microsoft\Virtual Machine\Guest).
 func (m *Machine) GuestInfo(ctx context.Context) (map[string]string, error) {
-	items, err := wmi[string](ctx, m, false, "guest information of", `
+	items, err := script[string](ctx, m, running, "guest information of", `
 $c=$cs.GetRelated('Msvm_KvpExchangeComponent') | Select-Object -First 1
-if ($c) { $c.GuestIntrinsicExchangeItems }`, nil)
+if ($c) { $c.GuestIntrinsicExchangeItems; $c.GuestExchangeItems }`, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -526,3 +660,41 @@ if ($c) { $c.GuestIntrinsicExchangeItems }`, nil)
 	}
 	return out, nil
 }
+
+// Events reads the logs of Hyper-V's worker and management service.
+func (m *Machine) Events(ctx context.Context, from, to time.Time) ([]vm.Event, error) {
+	raw, err := script[struct {
+		Time      time.Time
+		ID, Level int
+		Message   string
+	}](ctx, m, anyway, "events of", events+`
+$f=@{ LogName='Microsoft-Windows-Hyper-V-Worker-Admin','Microsoft-Windows-Hyper-V-VMMS-Admin'; Level=1,2,3; StartTime=(Get-Local $a.from); EndTime=(Get-Local $a.to) }
+Get-Events @{FilterHashtable=$f} | Where-Object { "$($_.Message)" -like "*$($cs.Name)*" } | Sort-Object TimeCreated |
+  ForEach-Object { [pscustomobject]@{ time=$_.TimeCreated.ToUniversalTime().ToString('o'); id=$_.Id; level=[int]$_.Level; message=$_.Message } }`,
+		map[string]any{"from": from, "to": to})
+	var out []vm.Event
+	for _, r := range raw {
+		out = append(out, vm.Event{Time: r.Time, ID: r.ID, Message: r.Message, Level: map[int]string{1: "critical", 2: "error"}[r.Level]})
+		if r.Level == 3 {
+			out[len(out)-1].Level = "warning"
+		}
+	}
+	return out, err
+}
+
+// Restarts counts event 18514, which the worker logs when the guest restarts.
+func (m *Machine) Restarts(ctx context.Context, since time.Time) (int, error) {
+	n, err := script[int](ctx, m, anyway, "restarts of", events+`
+$x="*[System[EventID=18514 and TimeCreated[@SystemTime>='$((Get-Local $a.since).ToUniversalTime().ToString('o'))']]] and *[UserData/VmlEventLog/VmId='$($cs.Name)']"
+@(Get-Events @{LogName='Microsoft-Windows-Hyper-V-Worker-Admin'; FilterXPath=$x}).Count`, map[string]any{"since": since})
+	if err != nil || len(n) != 1 {
+		return 0, err
+	}
+	return n[0], nil
+}
+
+// Get-WinEvent fails when nothing matches.
+const events = `
+function Get-Local($t) { [DateTimeOffset]::Parse($t,[Globalization.CultureInfo]::InvariantCulture).LocalDateTime }
+function Get-Events($p) { try { Get-WinEvent @p } catch { if ($_.FullyQualifiedErrorId -notlike 'NoMatchingEventsFound*') { throw } } }
+`

@@ -29,7 +29,7 @@ Keep `vmkit-agent.exe` next to `vmkit`, or set its path in the configuration.
 
 | Host | Needs |
 |---|---|
-| Windows | Hyper-V with its PowerShell module, administrator rights |
+| Windows | Hyper-V (its PowerShell module is not needed), administrator rights |
 | Linux | QEMU, `qemu-img`, OVMF; `swtpm` for a TPM; for disks also `qemu-nbd`, root, and `ntfs-3g` or a kernel with `ntfs3` |
 | Guests of QEMU | the [virtio-win](https://github.com/virtio-win/virtio-win-pkg-scripts) ISO for the agent's channel; `vsock` needs one with `viosock` (0.1.302 has it, 0.1.271 does not) |
 
@@ -38,8 +38,9 @@ Keep `vmkit-agent.exe` next to `vmkit`, or set its path in the configuration.
 | | |
 |---|---|
 | `list` `info` `create` `start` `stop` `delete` `adopt` `host` | machines |
-| `snapshot list/create/revert/delete` | snapshots |
+| `snapshot list/create/rename/revert/delete` | snapshots |
 | `drive disk/new/cd/detach/boot` | drives and boot order |
+| `events` | warnings and errors that Hyper-V logged about a machine |
 | `screen` `keys` `type` | screen and keyboard, without the agent |
 | `exec` `push` `pull` `guest` `wait` | work inside the guest |
 | `install` `images` `agent install/update` | install Windows, or the agent into an existing Windows |

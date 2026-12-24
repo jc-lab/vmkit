@@ -278,7 +278,13 @@ func (m *Machine) SetBootOrder(ctx context.Context, ids ...string) error {
 // ---- snapshots ----
 
 func (c *config) public(s snapshot) vm.Snapshot {
-	return vm.Snapshot{ID: s.ID, Name: s.Name, Parent: s.Parent, Created: s.Created, Current: s.ID == c.Current}
+	out := vm.Snapshot{ID: s.ID, Name: s.Name, Parent: s.Parent, Created: s.Created, Current: s.ID == c.Current}
+	for _, d := range s.Drives {
+		if p := s.Disks[d.ID]; p != "" {
+			out.Disks = append(out.Disks, p)
+		}
+	}
+	return out
 }
 
 func (c *config) list() []vm.Snapshot {
@@ -333,8 +339,8 @@ func (m *Machine) CreateSnapshot(ctx context.Context, name string) (out vm.Snaps
 		if err := m.needOff(ctx); err != nil {
 			return err
 		}
-		if _, err := vm.FindSnapshot(c.list(), name); err == nil {
-			return fmt.Errorf("a snapshot named %s already exists", name)
+		if err := vm.FreeSnapshotName(c.list(), name); err != nil {
+			return err
 		}
 		id := newUUID()
 		s := snapshot{ID: id, Name: name, Parent: c.Current, Created: time.Now().UTC().Truncate(time.Second),
@@ -369,6 +375,22 @@ func (m *Machine) CreateSnapshot(ctx context.Context, name string) (out vm.Snaps
 		return nil
 	})
 	return out, err
+}
+
+func (m *Machine) RenameSnapshot(ctx context.Context, name, newName string) error {
+	return m.update("rename a snapshot of", func(c *config) error {
+		s, err := vm.FindSnapshot(c.list(), name)
+		if err != nil {
+			return err
+		}
+		if !strings.EqualFold(s.Name, newName) {
+			if err := vm.FreeSnapshotName(c.list(), newName); err != nil {
+				return err
+			}
+		}
+		c.Snapshots[slices.IndexFunc(c.Snapshots, func(x snapshot) bool { return x.ID == s.ID })].Name = newName
+		return nil
+	})
 }
 
 func (m *Machine) RevertSnapshot(ctx context.Context, name string) error {

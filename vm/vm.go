@@ -69,7 +69,8 @@ type Host interface {
 	Close() error
 }
 
-// Spec describes a new machine. Machines boot with UEFI.
+// Spec describes a new machine. Machines boot with UEFI unless an option of the
+// backend says otherwise.
 type Spec struct {
 	Name     string `json:"name"`
 	CPUs     int    `json:"cpus,omitempty"`     // default 2
@@ -179,6 +180,10 @@ type Snapshot struct {
 	Parent  string    `json:"parent,omitempty"` // ID
 	Created time.Time `json:"created"`
 	Current bool      `json:"current,omitempty"` // the machine is based on it
+	// Disks are the files with the state of the disks, in the order of the
+	// drives. They must not change while the snapshot exists, but they can be
+	// read, or be the parent of other disks.
+	Disks []string `json:"disks,omitempty"`
 }
 
 // Machine is one virtual machine.
@@ -208,6 +213,8 @@ type Machine interface {
 
 	Snapshots(ctx context.Context) ([]Snapshot, error)
 	CreateSnapshot(ctx context.Context, name string) (Snapshot, error)
+	// RenameSnapshot changes the name of a snapshot given by name or ID.
+	RenameSnapshot(ctx context.Context, name, newName string) error
 	// RevertSnapshot returns to a snapshot given by name or ID.
 	RevertSnapshot(ctx context.Context, name string) error
 	// DeleteSnapshot removes a snapshot and keeps the machine's data.
@@ -220,6 +227,29 @@ type Machine interface {
 // Screenshotter is implemented by machines whose screen can be read.
 type Screenshotter interface {
 	Screenshot(ctx context.Context) (image.Image, error)
+}
+
+// Thumbnailer is implemented by machines that scale the screen themselves,
+// which costs less than a full picture.
+type Thumbnailer interface {
+	Thumbnail(ctx context.Context, width, height int) (image.Image, error)
+}
+
+// Event is a warning or an error that the hypervisor logged about a machine,
+// such as a full disk of the host. The guest knows nothing of these.
+type Event struct {
+	Time    time.Time `json:"time"`
+	ID      int       `json:"id"`
+	Level   string    `json:"level"` // critical, error, warning
+	Message string    `json:"message"`
+}
+
+// EventLog is implemented by machines whose hypervisor keeps a log.
+type EventLog interface {
+	// Events returns what was logged between two times, the oldest first.
+	Events(ctx context.Context, from, to time.Time) ([]Event, error)
+	// Restarts counts how often the guest restarted itself.
+	Restarts(ctx context.Context, since time.Time) (int, error)
 }
 
 // Keyboard is implemented by machines that accept keys from the host.
@@ -276,6 +306,19 @@ func FindSnapshot(list []Snapshot, name string) (Snapshot, error) {
 		return hit[0], nil
 	}
 	return Snapshot{}, fmt.Errorf("%d snapshots are named %q; use the ID", len(hit), name)
+}
+
+// FreeSnapshotName checks a name for a new snapshot.
+func FreeSnapshotName(list []Snapshot, name string) error {
+	if name == "" {
+		return errors.New("a snapshot needs a name")
+	}
+	for _, s := range list {
+		if strings.EqualFold(s.Name, name) || s.ID == name {
+			return fmt.Errorf("a snapshot named %s already exists", name)
+		}
+	}
+	return nil
 }
 
 // ChooseTransport picks a transport out of those a machine has.

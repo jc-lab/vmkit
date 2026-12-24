@@ -51,11 +51,11 @@ children are stopped.
 
 ## Hyper-V
 
-Changes use the Hyper-V PowerShell module, each in a new process. The module
-caches objects for the life of a process and then shows old data, for example no
-snapshots right after one was created. State, screen and keys use WMI in a
-process that stays open, because they are asked for often. Values are passed as
-JSON, never as text of a script.
+vmkit uses the WMI classes of Hyper-V, through PowerShell processes that stay
+open. The PowerShell module of Hyper-V is not used: it is an optional feature,
+takes seconds to load, and caches objects for the life of a process, so it shows
+old data, for example no snapshots right after one was created. Values are passed
+as JSON, never as text of a script.
 
 ## QEMU
 

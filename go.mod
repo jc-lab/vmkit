@@ -1,6 +1,6 @@
 module github.com/jc-lab/vmkit
 
-go 1.26.4
+go 1.26.0
 
 require (
 	github.com/Microsoft/go-winio v0.6.4

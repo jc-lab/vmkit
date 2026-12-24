@@ -241,7 +241,7 @@ func (a *app) vmCommands() []*cobra.Command {
 		})
 	}, 0)
 
-	return []*cobra.Command{list, hostInfo, create, info, start, stop, del, adopt, a.driveCommand(), a.snapshotCommand(), a.screenCommand(), a.keysCommand(), a.typeCommand()}
+	return []*cobra.Command{list, hostInfo, create, info, start, stop, del, adopt, a.driveCommand(), a.snapshotCommand(), a.eventsCommand(), a.screenCommand(), a.keysCommand(), a.typeCommand()}
 }
 
 func (a *app) driveCommand() *cobra.Command {
@@ -315,7 +315,32 @@ func (a *app) snapshotCommand() *cobra.Command {
 	}, 1)
 	revert := a.on("revert <vm> <name>", "Return to a snapshot", func(ctx context.Context, m vm.Machine, v []string) error { return m.RevertSnapshot(ctx, v[0]) }, 1)
 	del := a.on("delete <vm> <name>", "Delete a snapshot; the machine keeps its data", func(ctx context.Context, m vm.Machine, v []string) error { return m.DeleteSnapshot(ctx, v[0]) }, 1)
-	c.AddCommand(list, create, revert, del)
+	rename := a.on("rename <vm> <name> <new-name>", "Rename a snapshot", func(ctx context.Context, m vm.Machine, v []string) error {
+		return m.RenameSnapshot(ctx, v[0], v[1])
+	}, 2)
+	c.AddCommand(list, create, rename, revert, del)
+	return c
+}
+
+func (a *app) eventsCommand() *cobra.Command {
+	var since time.Duration
+	c := a.on("events <vm>", "Show warnings and errors that the hypervisor logged about a machine", func(ctx context.Context, m vm.Machine, _ []string) error {
+		l, ok := m.(vm.EventLog)
+		if !ok {
+			return vm.ErrNotSupported
+		}
+		now := time.Now()
+		ev, err := l.Events(ctx, now.Add(-since), now)
+		if err != nil {
+			return err
+		}
+		return a.print(ev, func(w io.Writer) {
+			for _, e := range ev {
+				row(w, e.Time.Local().Format("2006-01-02 15:04:05"), e.Level, e.ID, strings.Join(strings.Fields(e.Message), " "))
+			}
+		})
+	}, 0)
+	c.Flags().DurationVar(&since, "since", 24*time.Hour, "how far to look back")
 	return c
 }
 
