@@ -112,7 +112,16 @@ type channel struct {
 func (c *channel) send(f frame) error {
 	c.wmu.Lock()
 	defer c.wmu.Unlock()
+	return c.write(f)
+}
+
+// write needs wmu. A frame that is written in part would make the other side
+// wait for the rest for ever, so an error closes the channel.
+func (c *channel) write(f frame) error {
 	_, err := c.rw.Write(encode(f))
+	if err != nil {
+		c.rw.Close()
+	}
 	return err
 }
 
@@ -126,8 +135,7 @@ func (c *channel) sendFor(s *Session, f frame) error {
 		return ErrClosed
 	default:
 	}
-	_, err := c.rw.Write(encode(f))
-	return err
+	return c.write(f)
 }
 
 // Session is one session; it implements [io.ReadWriteCloser].
@@ -164,7 +172,7 @@ func (s *Session) finish(typ byte) {
 	defer s.ch.wmu.Unlock()
 	if !s.last {
 		s.last = true
-		s.ch.rw.Write(encode(frame{typ: typ, session: s.id}))
+		s.ch.write(frame{typ: typ, session: s.id})
 	}
 }
 
@@ -317,7 +325,7 @@ func Dial(ctx context.Context, rw io.ReadWriteCloser) (*Session, error) {
 
 // Serve accepts sessions on the guest side and calls handle for each in its
 // own goroutine. A new session ends the previous one. Serve returns when rw
-// fails; it closes rw only when it cannot answer a new session.
+// fails; it closes rw only when it cannot write.
 func Serve(rw io.ReadWriteCloser, handle func(*Session)) error {
 	ch := &channel{rw: rw}
 	r := bufio.NewReaderSize(rw, 2*maxFrame)
@@ -337,8 +345,6 @@ func Serve(rw io.ReadWriteCloser, handle func(*Session)) error {
 		s.acking.Store(false)
 		if err == nil {
 			s.start.Do(func() { handle(s) })
-		} else if err != ErrClosed {
-			rw.Close()
 		}
 	}
 	for {

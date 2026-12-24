@@ -115,3 +115,27 @@ func (c *portConn) Close() (err error) {
 	})
 	return err
 }
+
+// sendAll sends b with a function that reports whether an error only means
+// that the receiver has no space now.
+func sendAll(b []byte, shut <-chan struct{}, send func([]byte) (n int, full bool, err error)) (int, error) {
+	done, wait := 0, time.Millisecond
+	for done < len(b) {
+		n, full, err := send(b[done:])
+		switch {
+		case err != nil && !full:
+			return done, err
+		case n > 0:
+			done += n
+			wait = time.Millisecond
+			continue
+		}
+		select {
+		case <-shut:
+			return done, os.ErrClosed
+		case <-time.After(wait):
+			wait = min(2*wait, 20*time.Millisecond)
+		}
+	}
+	return done, nil
+}

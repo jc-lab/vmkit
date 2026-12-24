@@ -41,6 +41,11 @@ A shutdown through ACPI may not be enough: with fast startup, Windows saves the
 state of its drivers and brings it back. A restart, `vmkit stop` with a working
 agent, or `vmkit stop --force` is.
 
+The Windows driver of vsock, up to 0.1.302 at least, does not wait when the host's
+receive buffer is full: a send on a blocking socket fails with an undocumented
+code. The agent tries again. A write that fails in any other way closes the
+channel, because the other side would wait for the rest of the frame.
+
 Commands run in a job object. When the client goes away, the command and its
 children are stopped.
 

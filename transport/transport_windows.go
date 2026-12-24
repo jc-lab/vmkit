@@ -3,10 +3,10 @@ package transport
 import (
 	"context"
 	"encoding/binary"
-	"errors"
 	"fmt"
 	"io"
 	"sync"
+	"syscall"
 	"unsafe"
 
 	"github.com/Microsoft/go-winio"
@@ -219,7 +219,7 @@ func (l *vsockListener) Accept() (io.ReadWriteCloser, error) {
 			procClose.Call(c) // only the host may control the guest
 			continue
 		}
-		return &vsockConn{s: c}, nil
+		return &vsockConn{s: c, shut: make(chan struct{})}, nil
 	}
 }
 
@@ -230,6 +230,7 @@ func (l *vsockListener) Close() error {
 
 type vsockConn struct {
 	s    uintptr
+	shut chan struct{}
 	once sync.Once
 }
 
@@ -248,22 +249,23 @@ func (c *vsockConn) Read(b []byte) (int, error) {
 }
 
 func (c *vsockConn) Write(b []byte) (int, error) {
-	done := 0
-	for done < len(b) {
-		n, _, err := procSend.Call(c.s, uintptr(unsafe.Pointer(&b[done])), uintptr(min(len(b)-done, 1<<16)), 0)
+	return sendAll(b, c.shut, func(b []byte) (int, bool, error) {
+		n, _, err := procSend.Call(c.s, uintptr(unsafe.Pointer(&b[0])), uintptr(min(len(b), 1<<16)), 0)
 		if int32(n) < 0 {
-			return done, fmt.Errorf("vsock send: %w", err)
+			return 0, err == statusBufferTooSmall || err == windows.WSAEWOULDBLOCK, fmt.Errorf("vsock send: %w", err)
 		}
-		if n == 0 {
-			return done, errors.New("vsock send: nothing sent")
-		}
-		done += int(int32(n))
-	}
-	return done, nil
+		return int(int32(n)), false, nil
+	})
 }
+
+// statusBufferTooSmall is what send fails with, even on a blocking socket, when
+// the host's receive buffer is full: drivers up to 0.1.302 at least return the
+// NTSTATUS instead of waiting.
+const statusBufferTooSmall = syscall.Errno(0xC0000023)
 
 func (c *vsockConn) Close() error {
 	c.once.Do(func() {
+		close(c.shut)
 		procShut.Call(c.s, 2)
 		procClose.Call(c.s)
 	})

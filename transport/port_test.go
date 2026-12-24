@@ -62,3 +62,29 @@ func TestLostWrite(t *testing.T) {
 	}
 	c.Close()
 }
+
+func TestSendAll(t *testing.T) {
+	var got []byte
+	calls := 0
+	send := func(b []byte) (int, bool, error) {
+		if calls++; calls%2 == 0 {
+			return 0, true, errors.New("full")
+		}
+		n := min(len(b), 3)
+		got = append(got, b[:n]...)
+		return n, false, nil
+	}
+	if n, err := sendAll([]byte("0123456789"), nil, send); n != 10 || err != nil || string(got) != "0123456789" {
+		t.Errorf("sent %d %q, %v", n, got, err)
+	}
+	full := func([]byte) (int, bool, error) { return 0, true, errors.New("full") }
+	shut := make(chan struct{})
+	time.AfterFunc(20*time.Millisecond, func() { close(shut) })
+	if _, err := sendAll([]byte("x"), shut, full); !errors.Is(err, os.ErrClosed) {
+		t.Error(err)
+	}
+	broken := errors.New("broken")
+	if _, err := sendAll([]byte("x"), nil, func([]byte) (int, bool, error) { return 0, false, broken }); err != broken {
+		t.Error(err)
+	}
+}

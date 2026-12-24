@@ -213,6 +213,8 @@ func (r *receiver) Read(p []byte) (int, error) {
 		}
 		t, b, err := r.c.read()
 		switch {
+		case err == io.EOF: // cut off: a complete transfer has chunkEnd
+			r.err = io.ErrUnexpectedEOF
 		case err != nil:
 			r.err = err
 		case t == chunkData:

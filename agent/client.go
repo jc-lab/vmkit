@@ -97,22 +97,38 @@ func (c *Client) Close() error {
 // Initial returns the guest information read when connecting.
 func (c *Client) Initial() Info { return c.info }
 
+// cancelTimeout is how long a canceled call may take to end.
+const cancelTimeout = 2 * time.Second
+
 func (c *Client) open(ctx context.Context, r request) (*chunks, func(), error) {
 	st, err := c.mux.OpenStream()
 	if err != nil {
 		return nil, nil, err
 	}
+	finished := make(chan struct{})
 	stop := context.AfterFunc(ctx, func() {
+		// yamux cannot end a read whose data stopped in the middle of a
+		// message. The connection is broken then.
+		t := time.AfterFunc(cancelTimeout, func() {
+			select {
+			case <-finished:
+			default:
+				c.sess.Close()
+			}
+		})
 		st.SetDeadline(time.Now())
 		st.Close()
+		<-finished
+		t.Stop()
 	})
 	ch := &chunks{rw: st}
 	if err := ch.writeJSON(r); err != nil {
+		close(finished)
 		stop()
 		st.Close()
-		return nil, nil, err
+		return nil, nil, ctxErr(ctx, err)
 	}
-	return ch, func() { stop(); st.Close() }, nil
+	return ch, func() { close(finished); stop(); st.Close() }, nil
 }
 
 func ctxErr(ctx context.Context, err error) error {

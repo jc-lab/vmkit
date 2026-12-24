@@ -86,12 +86,36 @@ func (a *attached) waitReady(ctx context.Context, size int64) error {
 	return fmt.Errorf("%s did not become ready", a.device)
 }
 
+// server returns the qemu-nbd process behind the device, 0 if unknown.
+func (a *attached) server() int {
+	b, _ := os.ReadFile("/sys/block/" + filepath.Base(a.device) + "/pid")
+	// This is a thread of the process, and it ends earlier.
+	st, _ := os.ReadFile("/proc/" + strings.TrimSpace(string(b)) + "/status")
+	for _, l := range strings.Split(string(st), "\n") {
+		if v, ok := strings.CutPrefix(l, "Tgid:"); ok {
+			n, _ := strconv.Atoi(strings.TrimSpace(v))
+			return n
+		}
+	}
+	return 0
+}
+
 func (a *attached) detach() error {
+	pid := a.server()
 	if _, err := output(context.Background(), "qemu-nbd", "--disconnect", a.device); err != nil {
 		return err
 	}
-	for range 200 { // until all data is in the file
-		if !exists("/sys/block/" + filepath.Base(a.device) + "/pid") {
+	// The device is free before the process has written all data to the file
+	// and unlocked it.
+	running := func() bool {
+		if exists("/sys/block/" + filepath.Base(a.device) + "/pid") {
+			return true
+		}
+		b, _ := os.ReadFile(fmt.Sprintf("/proc/%d/comm", pid))
+		return pid != 0 && strings.HasPrefix(string(b), "qemu-nbd")
+	}
+	for end := time.Now().Add(2 * time.Minute); time.Now().Before(end); {
+		if !running() {
 			return nil
 		}
 		time.Sleep(50 * time.Millisecond)
