@@ -54,15 +54,16 @@ function Set-Device($o) { $null=Invoke-Job (Get-Svc Msvm_VirtualSystemManagement
 function Add-Device($set,$o) { [wmi](Invoke-Job (Get-Svc Msvm_VirtualSystemManagementService) AddResourceSettings @{AffectedConfiguration=$set.__PATH;ResourceSettings=[string[]]@($o.GetText(1))}).ResultingResourceSettings[0] }
 function Remove-Device($o) { $null=Invoke-Job (Get-Svc Msvm_VirtualSystemManagementService) RemoveResourceSettings @{ResourceSettings=[string[]]@($o.__PATH)} }
 function New-Device($class,$type) { @(Get-Obj $class "ResourceSubType='Microsoft:Hyper-V:$type' AND InstanceID LIKE '%Default'")[0] }
-function Get-Controllers($set) {
+function Get-Controllers($res) {
   $n=0
-  foreach ($c in $set.GetRelated('Msvm_ResourceAllocationSettingData')) {
+  foreach ($c in $res | Sort-Object InstanceID) {
     if ($c.ResourceSubType -like '*:Emulated IDE Controller') { [pscustomobject]@{ id="ide:$($c.Address)"; size=2; iid=$c.InstanceID; path=$c.__PATH } }
     if ($c.ResourceSubType -like '*:Synthetic SCSI Controller') { [pscustomobject]@{ id="scsi:$n"; size=64; iid=$c.InstanceID; path=$c.__PATH }; $n++ } } }
 function Get-Drives($set) {
-  $ctl=@{}; foreach ($c in Get-Controllers $set) { $ctl[$c.iid]=$c.id }
+  $res=@($set.GetRelated('Msvm_ResourceAllocationSettingData'))
+  $ctl=@{}; foreach ($c in Get-Controllers $res) { $ctl[$c.iid]=$c.id }
   $med=@{}; foreach ($m in $set.GetRelated('Msvm_StorageAllocationSettingData')) { $med["$(Get-IID $m.Parent)"]=$m }
-  $l=foreach ($d in $set.GetRelated('Msvm_ResourceAllocationSettingData')) {
+  $l=foreach ($d in $res) {
     $k=switch -wildcard ($d.ResourceSubType) { '*:Synthetic Disk Drive' { 'disk' } '*:Physical Disk Drive' { 'disk' } '*:Synthetic DVD Drive' { 'cdrom' } }
     if (!$k) { continue }
     $m=$med[$d.InstanceID]; $p=if ($m) { $m.HostResource } else { $d.HostResource }
@@ -75,7 +76,7 @@ function Add-Drive($set,$kind,$path) {
   if ($kind -eq 'cdrom') { $d=($all | Where-Object { $_.kind -eq 'cdrom' -and !$_.medium } | Select-Object -First 1).drive }
   $made=!$d
   if (!$d) {
-    $ctl=@(Get-Controllers $set | Sort-Object id -Descending:($kind -eq 'cdrom' -and $set.VirtualSystemSubType -like '*:1'))
+    $ctl=@(Get-Controllers $set.GetRelated('Msvm_ResourceAllocationSettingData') | Sort-Object id -Descending:($kind -eq 'cdrom' -and $set.VirtualSystemSubType -like '*:1'))
     :find foreach ($c in $ctl) { for ($i=0; $i -lt $c.size; $i++) { if ("$($c.id):$i" -notin $all.id) { break find } } }
     if ($i -ge $c.size) { throw 'the controllers have no free place for a drive' }
     $d=New-Device Msvm_ResourceAllocationSettingData "Synthetic $($t[0]) Drive"
@@ -91,7 +92,7 @@ function Set-BootOrder($id,$ids) {
   $set.BootSourceOrder=[string[]](@(foreach ($i in $first) { $all | Where-Object { (Get-IID $_) -eq $i } })+@($all | Where-Object { (Get-IID $_) -notin $first }))
   Set-Machine $set }
 function Get-Info($id) {
-  $null=Get-Svc Msvm_VirtualSystemManagementService
+  if (!$id) { $null=Get-Svc Msvm_VirtualSystemManagementService }
   $id=$id -replace '[^0-9A-Fa-f-]',''; $like=if ($id) { "InstanceID LIKE 'Microsoft:$id%'" }; $res=@{}; $hb=@{}
   foreach ($c in 'Msvm_ProcessorSettingData','Msvm_MemorySettingData') { foreach ($o in Get-Obj $c $like) { $res["$c/"+(($o.InstanceID -split '\\')[0] -replace '^Microsoft:','')]=$o.VirtualQuantity } }
   foreach ($o in Get-Obj Msvm_HeartbeatComponent $(if ($id) { "SystemName='$id'" })) { $hb[$o.SystemName]=switch ($o.OperationalStatus[0]) { 2 { 'OK' } 12 { 'No Contact' } 13 { 'Lost Communication' } default { "$_" } } }

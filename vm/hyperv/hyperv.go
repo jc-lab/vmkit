@@ -466,10 +466,13 @@ Set-BootOrder $a.id $a.ids`, map[string]any{"ids": ids})
 func (m *Machine) Snapshots(ctx context.Context) ([]vm.Snapshot, error) {
 	return script[vm.Snapshot](ctx, m, anyway, "snapshots of", `
 $cur=Get-ID $set.Parent
+# All disks at once: a query for each snapshot would take long. An ID is Microsoft:snapshot\controller\bus\place\L.
+$disks=@{}; foreach ($d in Get-Obj Msvm_StorageAllocationSettingData "ResourceSubType='Microsoft:Hyper-V:Virtual Hard Disk'" | Sort-Object { ($_.InstanceID -split '\\')[1,2] -join '\' },{ [int]($_.InstanceID -split '\\')[3] }) {
+  $disks[($d.InstanceID -split '\\')[0]]+=[string[]]@($d.HostResource) }
 foreach ($s in Get-Obj Msvm_VirtualSystemSettingData "VirtualSystemIdentifier='$($cs.Name)' AND VirtualSystemType='Microsoft:Hyper-V:Snapshot:Realized'" | Sort-Object CreationTime) {
   $id=$s.InstanceID.Replace('Microsoft:','').ToLower()
   [pscustomobject]@{ id=$id; name=$s.ElementName; parent=(Get-ID $s.Parent); created=[Management.ManagementDateTimeConverter]::ToDateTime($s.CreationTime).ToUniversalTime().ToString('o')
-    current=($id -eq $cur); disks=[string[]]@(Get-Drives $s | Where-Object { $_.kind -eq 'disk' -and $_.path } | ForEach-Object path) } }`, nil)
+    current=($id -eq $cur); disks=[string[]]@($disks[$s.InstanceID]) } }`, nil)
 }
 
 func (m *Machine) CreateSnapshot(ctx context.Context, name string) (vm.Snapshot, error) {
