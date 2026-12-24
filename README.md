@@ -171,11 +171,12 @@ are set; each test file explains them.
 |---|---|
 | Hyper-V, Windows 11 host | everything, including `install` of Windows 11 25H2 with a TPM and Secure Boot |
 | QEMU 11.2, Windows host (WHPX) | PE, `install` of Windows 11 25H2 with virtio disk and network, over virtio-serial |
-| QEMU with KVM, Debian 13 host | PE over vsock and virtio-serial, swtpm, snapshots, disks with `ntfs-3g` and `ntfs3` |
+| QEMU 8.2 with KVM, Ubuntu 24.04 host | `install` of Windows 11 25H2 with a TPM, over vsock and over virtio-serial; files, commands, snapshots; both channels under load |
+| QEMU with KVM, Debian 13 host (nested) | PE over vsock and virtio-serial, disks with `ntfs-3g` and `ntfs3` |
 
-Not tried yet: a complete `install` on a physical Linux host (in a nested one,
-Windows PE stopped working during the image), the kernel's `ntfs` driver,
-bridges and Secure Boot with QEMU, and guests older than Windows 11.
+Not tried yet: the kernel's `ntfs` driver, bridges and Secure Boot with QEMU, and
+guests older than Windows 11. In the nested Debian host, Windows PE stopped
+working while the image was applied; this did not happen on real hardware.
 
 ## License
 
