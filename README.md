@@ -31,7 +31,7 @@ Keep `vmkit-agent.exe` next to `vmkit`, or set its path in the configuration.
 |---|---|
 | Windows | Hyper-V with its PowerShell module, administrator rights |
 | Linux | QEMU, `qemu-img`, OVMF; `swtpm` for a TPM; for disks also `qemu-nbd`, root, and `ntfs-3g` or a kernel with `ntfs3` |
-| Guests of QEMU | the [virtio-win](https://github.com/virtio-win/virtio-win-pkg-scripts) ISO for the agent's channel |
+| Guests of QEMU | the [virtio-win](https://github.com/virtio-win/virtio-win-pkg-scripts) ISO for the agent's channel; `vsock` needs one with `viosock` (0.1.302 has it, 0.1.271 does not) |
 
 ## Commands
 

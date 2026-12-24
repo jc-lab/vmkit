@@ -2,10 +2,12 @@ package winpe
 
 import (
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
 	"github.com/jc-lab/vmkit/iso"
+	"github.com/jc-lab/vmkit/transport"
 	"github.com/jc-lab/vmkit/wim"
 )
 
@@ -47,5 +49,39 @@ func TestBuild(t *testing.T) {
 	}
 	if o.VirtioISO != "" && !img.Exists("vmkit/drivers/00-vioserial/vioser.inf") {
 		t.Error("vioserial is missing")
+	}
+}
+
+// An ISO without viosock is good enough for virtio-serial.
+func TestVirtioDrivers(t *testing.T) {
+	b := &iso.Builder{Label: "virtio-win-old"}
+	for _, n := range []string{"vioserial/w11/amd64/vioser.inf", "vioserial/w11/amd64/vioser.pdb", "viostor/w10/amd64/viostor.inf"} {
+		b.AddBytes(n, []byte("x"))
+	}
+	p := filepath.Join(t.TempDir(), "v.iso")
+	if err := b.WriteFile(p); err != nil {
+		t.Fatal(err)
+	}
+	files, err := VirtioDrivers(p, "amd64", 26100, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var names []string
+	for _, f := range files {
+		names = append(names, f.Name)
+	}
+	if got := strings.Join(names, " "); got != "00-vioserial/vioser.inf 02-viostor/viostor.inf" {
+		t.Errorf("drivers: %s", got)
+	}
+	for k, want := range map[transport.Kind]string{transport.VirtioSerial: "", transport.VSock: "viosock", transport.HVSock: ""} {
+		if got := MissingDriver(k, files); got != want {
+			t.Errorf("missing for %s: %q, want %q", k, got, want)
+		}
+	}
+	if _, err := VirtioDrivers(p, "amd64", 26100, []string{"viosock"}); err == nil {
+		t.Error("a driver that was asked for may be missing")
+	}
+	if _, err := VirtioDrivers(p, "arm64", 26100, nil); err == nil {
+		t.Error("no driver at all is accepted")
 	}
 }

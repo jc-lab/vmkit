@@ -43,7 +43,8 @@ type Options struct {
 	Transport transport.Kind
 	// VirtioISO and Drivers supply drivers. The virtio channels need them.
 	VirtioISO string
-	// DriverNames are taken from VirtioISO; nil means the default ones.
+	// DriverNames are taken from VirtioISO; nil means the default ones
+	// which it has.
 	DriverNames []string
 	Drivers     []string // directories with .inf files
 
@@ -130,12 +131,11 @@ func Install(ctx context.Context, m vm.Machine, o Options) error {
 	}
 	var drivers []winpe.DriverFile
 	if o.VirtioISO != "" {
-		names := o.DriverNames
-		if names == nil {
-			names = winpe.DefaultVirtioDrivers
-		}
-		if drivers, err = winpe.VirtioDrivers(o.VirtioISO, img.ArchName(), img.Build, names); err != nil {
+		if drivers, err = winpe.VirtioDrivers(o.VirtioISO, img.ArchName(), img.Build, o.DriverNames); err != nil {
 			return err
+		}
+		if n := winpe.MissingDriver(d.Kind(), drivers); n != "" && len(o.Drivers) == 0 {
+			return fmt.Errorf("the %s channel needs the driver %s, which %s does not have: use a newer virtio-win ISO or another channel", d.Kind(), n, o.VirtioISO)
 		}
 	}
 

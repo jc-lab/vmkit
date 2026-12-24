@@ -13,6 +13,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"github.com/jc-lab/vmkit/iso"
@@ -38,9 +39,11 @@ type Options struct {
 	// VirtioISO is a virtio-win ISO. The drivers of the virtio transports
 	// (and of DriverNames) are taken from it.
 	VirtioISO string
-	// DriverNames are the drivers to take from VirtioISO; nil means
-	// DefaultVirtioDrivers.
+	// DriverNames are the drivers to take from VirtioISO; nil means those of
+	// DefaultVirtioDrivers which the ISO has.
 	DriverNames []string
+	// Warn receives remarks about the result, such as a missing driver.
+	Warn func(string)
 	// Files are added to PE: path in PE → file on the host.
 	Files map[string]string
 	// TempDir holds the edited boot.wim while building.
@@ -51,6 +54,22 @@ type Options struct {
 // agent's channels, disks and the network. PE loads them in this order, so
 // the host can connect early.
 var DefaultVirtioDrivers = []string{"vioserial", "viosock", "viostor", "vioscsi", "NetKVM"}
+
+// channelDrivers are the drivers without which a channel does not work.
+var channelDrivers = map[transport.Kind]string{transport.VirtioSerial: "vioserial", transport.VSock: "viosock"}
+
+// MissingDriver returns the name of the driver which a channel needs, if it is
+// not among the drivers from a virtio-win ISO; otherwise "".
+func MissingDriver(k transport.Kind, drivers []DriverFile) string {
+	n := channelDrivers[k]
+	if n == "" || slices.ContainsFunc(drivers, func(f DriverFile) bool {
+		dir, _, _ := strings.Cut(f.Name, "/")
+		return strings.HasSuffix(dir, "-"+n)
+	}) {
+		return ""
+	}
+	return n
+}
 
 const driverDir = "vmkit/drivers/"
 
@@ -209,13 +228,14 @@ func (o *Options) changes(arch string, build int) ([]wim.Change, error) {
 		}
 	}
 	if o.VirtioISO != "" {
-		names := o.DriverNames
-		if names == nil {
-			names = DefaultVirtioDrivers
-		}
-		files, err := VirtioDrivers(o.VirtioISO, arch, build, names)
+		files, err := VirtioDrivers(o.VirtioISO, arch, build, o.DriverNames)
 		if err != nil {
 			return nil, err
+		}
+		for _, k := range []transport.Kind{transport.VirtioSerial, transport.VSock} {
+			if n := MissingDriver(k, files); n != "" && o.Warn != nil && len(o.Drivers) == 0 {
+				o.Warn(fmt.Sprintf("%s has no driver %s for %s; PE cannot use %s", o.VirtioISO, n, arch, k))
+			}
 		}
 		for _, f := range files {
 			cs = append(cs, wim.Change{Path: driverDir + f.Name, Data: f.Data})
@@ -235,13 +255,18 @@ type DriverFile struct {
 }
 
 // VirtioDrivers reads driver packages from a virtio-win ISO, in the variant
-// for a Windows build.
+// for a Windows build. names nil means DefaultVirtioDrivers without those that
+// the ISO does not have: older ones lack viosock, for example.
 func VirtioDrivers(isoPath, arch string, build int, names []string) ([]DriverFile, error) {
 	v, err := iso.Open(isoPath)
 	if err != nil {
 		return nil, err
 	}
 	defer v.Close()
+	optional := names == nil
+	if optional {
+		names = DefaultVirtioDrivers
+	}
 	oses := []string{"w10"}
 	if build >= 22000 {
 		oses = []string{"w11", "w10"}
@@ -269,9 +294,12 @@ func VirtioDrivers(isoPath, arch string, build int, names []string) ([]DriverFil
 			}
 			break
 		}
-		if !found {
+		if !found && !optional {
 			return nil, fmt.Errorf("%s has no driver %s for %s", isoPath, n, arch)
 		}
+	}
+	if len(out) == 0 && len(names) > 0 {
+		return nil, fmt.Errorf("%s has no virtio drivers for %s", isoPath, arch)
 	}
 	return out, nil
 }

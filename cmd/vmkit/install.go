@@ -47,6 +47,7 @@ func (a *app) fillPE(p *peFlags, windowsISO string) error {
 			}
 		}
 	}
+	p.o.Warn = func(s string) { fmt.Fprintln(os.Stderr, "warning:", s) }
 	first(&p.o.WindowsISO, windowsISO, a.cfg.WindowsISO)
 	first(&p.o.BootWIM, a.cfg.BootWIM)
 	first(&p.o.VirtioISO, a.cfg.VirtioISO)
