@@ -166,6 +166,7 @@ function Add-Drive($vm,$d,$dir) {
       if (!$p) { for ($i=0; Test-Path -LiteralPath ($p=Join-Path $dir "disk$i.vhdx"); $i++) {} }
       if (Test-Path -LiteralPath $p) { throw "$p already exists" }
       $null=New-Item -ItemType Directory -Force -Path (Split-Path $p)
+      if ($d.parent -and $d.size) { throw 'a disk with a parent takes the size of its parent' }
       if ($d.parent) { $null=New-VHD -Path $p -ParentPath $d.parent -Differencing }
       else { $null=New-VHD -Path $p -SizeBytes ([uint64]$d.size) -Dynamic }
     }
