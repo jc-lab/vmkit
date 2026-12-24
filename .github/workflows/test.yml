@@ -1,0 +1,92 @@
+name: Test
+
+on:
+  push:
+    branches: ["**"] # not tags; release.yml calls this workflow for them
+  pull_request:
+  workflow_dispatch:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-2025]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version: "1.26"
+      - run: go vet ./...
+      - run: go test ./...
+
+  # Pull requests read the cache of main, so it is filled here.
+  isos:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/isos
+        with:
+          fill-only: "true"
+
+  # The tests which need QEMU, root or a Windows ISO.
+  # They use KVM: Windows PE needs longer than the test's limit without it.
+  # Nested KVM of the hosted runners has known problems, which can fail a boot:
+  # https://github.com/actions/runner-images/issues/15497 and 15441.
+  qemu:
+    if: github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    concurrency:
+      group: qemu-${{ github.ref }}
+      cancel-in-progress: true
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version: "1.26"
+      - name: Install QEMU
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            qemu-system-x86 qemu-utils ovmf swtpm ntfs-3g dosfstools fdisk
+          sudo modprobe -a nbd ntfs3 vhost_vsock
+          sudo chmod 666 /dev/kvm /dev/vhost-vsock
+      - name: Snapshots
+        run: go test -v -run 'TestSnapshots' ./vm/qemu
+      - name: Disks
+        run: |
+          go test -c -o "$RUNNER_TEMP/disk.test" ./disk
+          sudo VMKIT_TEST_DISK=1 "$RUNNER_TEMP/disk.test" -test.v
+      - uses: ./.github/actions/isos
+      - name: Images
+        env:
+          VMKIT_TEST_ISO: ${{ runner.temp }}/isos/windows.iso
+        run: go test -v ./iso ./wim
+      - name: Build Windows PE
+        env:
+          VMKIT_TEST_ISO: ${{ runner.temp }}/isos/windows.iso
+          VMKIT_TEST_VIRTIO: ${{ runner.temp }}/isos/virtio-win.iso
+          VMKIT_TEST_AGENT: ${{ runner.temp }}/vmkit-agent.exe
+          VMKIT_TEST_KEEP: ${{ runner.temp }}/pe.iso
+        run: |
+          GOOS=windows CGO_ENABLED=0 go build -o "$VMKIT_TEST_AGENT" ./cmd/vmkit-agent
+          go test -v ./winpe
+      - name: Boot Windows PE, virtio-serial
+        env:
+          VMKIT_TEST_PE: ${{ runner.temp }}/pe.iso
+          VMKIT_TEST_TRANSPORT: virtio-serial
+        run: go test -v -run TestBoot -timeout 15m ./vm/qemu
+      - name: Boot Windows PE, vsock
+        env:
+          VMKIT_TEST_PE: ${{ runner.temp }}/pe.iso
+          VMKIT_TEST_TRANSPORT: vsock
+        run: go test -v -run TestBoot -timeout 15m ./vm/qemu

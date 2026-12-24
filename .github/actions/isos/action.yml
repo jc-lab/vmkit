@@ -1,0 +1,37 @@
+name: ISOs for the tests
+description: Puts windows.iso and virtio-win.iso into isos in the runner's temporary directory
+
+inputs:
+  fill-only:
+    description: Only make sure that the cache has the files
+    default: "false"
+
+runs:
+  using: composite
+  steps:
+    - id: cache
+      uses: actions/cache/restore@v6
+      with:
+        path: ${{ runner.temp }}/isos
+        key: isos-${{ hashFiles('.github/actions/isos/SHA256SUMS') }}
+        lookup-only: ${{ inputs.fill-only }}
+    - name: Download
+      if: steps.cache.outputs.cache-hit != 'true'
+      shell: bash
+      env:
+        # Windows 11 Enterprise 24H2, evaluation
+        WINDOWS_URL: https://software-static.download.prss.microsoft.com/dbazure/888969d5-f34g-4e03-ac9d-1f9786c66749/26100.1742.240906-0331.ge_release_svc_refresh_CLIENTENTERPRISEEVAL_OEMRET_x64FRE_en-us.iso
+        VIRTIO_URL: https://fedorapeople.org/groups/virt/virtio-win/direct-downloads/archive-virtio/virtio-win-0.1.302-1/virtio-win-0.1.302.iso
+      run: |
+        mkdir -p "$RUNNER_TEMP/isos"
+        cd "$RUNNER_TEMP/isos"
+        curl -fsSL --retry 5 --retry-all-errors --parallel \
+          -o windows.iso "$WINDOWS_URL" -o virtio-win.iso "$VIRTIO_URL"
+        sha256sum -c "$GITHUB_ACTION_PATH/SHA256SUMS"
+    # Other branches can read only the caches of main, and the files are too
+    # large to keep a copy for each pull request (10 GB for a repository).
+    - if: steps.cache.outputs.cache-hit != 'true' && github.ref == 'refs/heads/main'
+      uses: actions/cache/save@v6
+      with:
+        path: ${{ runner.temp }}/isos
+        key: ${{ steps.cache.outputs.cache-primary-key }}
