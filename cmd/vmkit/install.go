@@ -326,7 +326,21 @@ func (a *app) agentCommand() *cobra.Command {
 	}, 0)
 	a.addPEFlags(install, &p, true)
 	install.Flags().StringVar(&p.o.WindowsISO, "iso", "", "Windows installation ISO to build PE from")
-	c.AddCommand(install)
+	var u peFlags
+	update := a.on("update <vm>", "Replace the agent of a running Windows", func(ctx context.Context, m vm.Machine, _ []string) error {
+		if err := a.fillPE(&u, ""); err != nil {
+			return err
+		}
+		d, err := m.Agent(ctx, transport.Kind(a.transport))
+		if err != nil {
+			return err
+		}
+		ctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
+		defer cancel()
+		return deploy.UpdateAgent(ctx, d, u.o.Agent)
+	}, 0)
+	update.Flags().StringVar(&u.o.Agent, "agent", "", "the new vmkit-agent.exe (default: next to vmkit)")
+	c.AddCommand(install, update)
 	return c
 }
 

@@ -42,7 +42,7 @@ Keep `vmkit-agent.exe` next to `vmkit`, or set its path in the configuration.
 | `drive disk/new/cd/detach/boot` | drives and boot order |
 | `screen` `keys` `type` | screen and keyboard, without the agent |
 | `exec` `push` `pull` `guest` `wait` | work inside the guest |
-| `install` `images` `agent install` | install Windows, or the agent into an existing Windows |
+| `install` `images` `agent install/update` | install Windows, or the agent into an existing Windows |
 | `pe build/start/stop` | Windows PE |
 | `disk create/convert/info/ls/put/get/rm` | disks of machines that are off |
 
@@ -164,6 +164,18 @@ are set; each test file explains them.
 | `VMKIT_TEST_HYPERV`, `VMKIT_TEST_SWITCH` | directory and switch for a Hyper-V machine |
 | `VMKIT_TEST_DIR`, `_ACCEL`, `_BUS`, `_TRANSPORT` | QEMU settings |
 | `VMKIT_TEST_DISK=1` | attach disks (administrator) |
+
+## What has been tried
+
+| | |
+|---|---|
+| Hyper-V, Windows 11 host | everything, including `install` of Windows 11 25H2 with a TPM and Secure Boot |
+| QEMU 11.2, Windows host (WHPX) | PE, `install` of Windows 11 25H2 with virtio disk and network, over virtio-serial |
+| QEMU with KVM, Debian 13 host | PE over vsock and virtio-serial, swtpm, snapshots, disks with `ntfs-3g` and `ntfs3` |
+
+Not tried yet: a complete `install` on a physical Linux host (in a nested one,
+Windows PE stopped working during the image), the kernel's `ntfs` driver,
+bridges and Secure Boot with QEMU, and guests older than Windows 11.
 
 ## License
 

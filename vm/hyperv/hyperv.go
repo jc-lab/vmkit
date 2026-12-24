@@ -519,7 +519,8 @@ if ($c) { $c.GuestIntrinsicExchangeItems }`, nil)
 				data = p.Value
 			}
 		}
-		if name != "" {
+		// The data of the unused RDPAddress keys is a sentence that says so.
+		if name != "" && !strings.HasPrefix(name, "RDPAddress") {
 			out[name] = data
 		}
 	}

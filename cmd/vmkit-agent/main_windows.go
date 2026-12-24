@@ -87,7 +87,12 @@ func install(list string) error {
 	}
 	defer m.Disconnect()
 	dst := installPath()
+	args := []string{"service"}
 	if s, err := m.OpenService(serviceName); err == nil { // update
+		if c, err := s.Config(); err == nil && list == "" {
+			_, list, _ = strings.Cut(c.BinaryPathName, " -transport ")
+			list = strings.Trim(list, `" `)
+		}
 		stopService(s)
 		s.Delete()
 		s.Close()
@@ -97,7 +102,6 @@ func install(list string) error {
 			return err
 		}
 	}
-	args := []string{"service"}
 	if list != "" {
 		args = append(args, "-transport", list)
 	}

@@ -173,6 +173,9 @@ func guestInfo() Info {
 			i.Revision = int(u)
 		}
 		k.Close()
+		if i.Build >= 22000 { // the registry of Windows 11 says Windows 10
+			i.Product = strings.Replace(i.Product, "Windows 10", "Windows 11", 1)
+		}
 	}
 	if k, err := registry.OpenKey(registry.LOCAL_MACHINE, `SYSTEM\Setup`, registry.QUERY_VALUE); err == nil {
 		for _, n := range []string{"SystemSetupInProgress", "OOBEInProgress"} {
@@ -186,6 +189,11 @@ func guestInfo() Info {
 	i.BootTime = time.Now().Add(-time.Duration(ms) * time.Millisecond).Truncate(time.Second)
 	if !i.WinPE {
 		i.ConsoleUser, i.DesktopReady = consoleUser()
+		// The first start's pages run as this user after setup says it is
+		// done.
+		if strings.HasSuffix(strings.ToLower(i.ConsoleUser), `\defaultuser0`) {
+			i.SetupPhase, i.DesktopReady = true, false
+		}
 	}
 	return i
 }
@@ -204,15 +212,21 @@ func consoleUser() (string, bool) {
 		return user, false
 	}
 	defer windows.CloseHandle(snap)
+	shell, welcome := false, false
 	pe := windows.ProcessEntry32{Size: uint32(unsafe.Sizeof(windows.ProcessEntry32{}))}
 	for err = windows.Process32First(snap, &pe); err == nil; err = windows.Process32Next(snap, &pe) {
 		var ps uint32
-		if strings.EqualFold(windows.UTF16ToString(pe.ExeFile[:]), "explorer.exe") &&
-			windows.ProcessIdToSessionId(pe.ProcessID, &ps) == nil && ps == sess {
-			return user, true
+		if windows.ProcessIdToSessionId(pe.ProcessID, &ps) != nil || ps != sess {
+			continue
+		}
+		switch strings.ToLower(windows.UTF16ToString(pe.ExeFile[:])) {
+		case "explorer.exe":
+			shell = true
+		case "firstlogonanim.exe": // covers the screen at the first sign-in
+			welcome = true
 		}
 	}
-	return user, false
+	return user, shell && !welcome
 }
 
 var procWTSQuery = windows.NewLazySystemDLL("wtsapi32.dll").NewProc("WTSQuerySessionInformationW")

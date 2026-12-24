@@ -4,10 +4,12 @@
 package deploy
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
 	"io"
+	"os"
 	"regexp"
 	"slices"
 	"strconv"
@@ -195,13 +197,9 @@ assign letter=W
 create partition primary
 format quick fs=ntfs label=Recovery
 assign letter=R
+set id=de94bba4-06d1-4d40-a16a-bfd50179d6ac
+gpt attributes=0x8000000000000001
 `, disk), "\n", "\r\n")
-}
-
-// hideRecovery gives the recovery partition its type. The volume vanishes for
-// a moment and may lose its letter, so this comes last.
-func hideRecovery(disk int) string {
-	return fmt.Sprintf("select disk %d\r\nselect partition 4\r\nset id=de94bba4-06d1-4d4d-a16a-bfd50179d6ac\r\ngpt attributes=0x8000000000000001\r\n", disk)
 }
 
 func (o *Options) apply(ctx context.Context, pe *winpe.Session, img wim.ImageInfo, drivers []winpe.DriverFile, unattend []byte, kind transport.Kind) error {
@@ -244,12 +242,6 @@ func (o *Options) apply(ctx context.Context, pe *winpe.Session, img wim.ImageInf
 		return err
 	}
 	if err := recovery(ctx, pe, run); err != nil {
-		return err
-	}
-	if err := pe.PutBytes(ctx, []byte(hideRecovery(o.Disk)), peWork+"recovery.txt"); err != nil {
-		return err
-	}
-	if err := run("diskpart.exe", "/s", peWork+"recovery.txt"); err != nil {
 		return err
 	}
 
@@ -360,8 +352,9 @@ func recovery(ctx context.Context, pe *winpe.Session, run func(...string) error)
 	if err := pe.Mkdir(ctx, dir); err != nil {
 		return err
 	}
-	if out, err := pe.Cmd(ctx, `copy /b /y /h "`+src+`" "`+dir+`\Winre.wim"`); err != nil {
-		return fmt.Errorf("copy the recovery environment: %w%s", err, out)
+	// The file is hidden, which copy does not see.
+	if err := run("xcopy.exe", src, dir+`\`, "/h", "/k", "/y"); err != nil {
+		return err
 	}
 	return run(winDrive+`Windows\System32\ReAgentc.exe`, "/setreimage", "/path", dir, "/target", winDrive+"Windows")
 }
@@ -415,6 +408,50 @@ func InstallAgent(ctx context.Context, pe *agent.Client, root, exe string, kinds
 		}
 	}
 	return nil
+}
+
+// UpdateAgent replaces the agent of a running Windows through the agent
+// itself, and waits until the new one answers.
+func UpdateAgent(ctx context.Context, d transport.Dialer, exe string) error {
+	want, err := os.ReadFile(exe)
+	if err != nil {
+		return err
+	}
+	c, err := agent.Wait(ctx, d)
+	if err != nil {
+		return err
+	}
+	if i := c.Initial(); i.OS != "windows" || i.WinPE {
+		c.Close()
+		return errors.New("the agent can be updated only in an installed Windows")
+	}
+	const tmp = `C:\Windows\Temp\vmkit-agent-new.exe`
+	if err = c.PutBytes(ctx, want, tmp); err == nil {
+		// The connection ends when the old service stops; the installer
+		// goes on.
+		_, err = c.Output(ctx, agent.ExecRequest{Args: []string{tmp, "install"}})
+	}
+	c.Close()
+	var failed *agent.ExitError
+	if errors.As(err, &failed) || ctx.Err() != nil {
+		return err
+	}
+	for {
+		if c, err = agent.Wait(ctx, d); err != nil {
+			return fmt.Errorf("after the update: %w", err)
+		}
+		got, err := c.GetBytes(ctx, `C:\Program Files\vmkit\vmkit-agent.exe`)
+		if err == nil && bytes.Equal(got, want) {
+			c.Remove(ctx, tmp, false) // still running for a moment, perhaps
+			return c.Close()
+		}
+		c.Close()
+		select {
+		case <-ctx.Done():
+			return fmt.Errorf("the agent was not replaced: %w", ctx.Err())
+		case <-time.After(time.Second):
+		}
+	}
 }
 
 // percent finds dism's progress in its output.
