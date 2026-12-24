@@ -51,11 +51,17 @@ children are stopped.
 
 ## Hyper-V
 
-vmkit uses the WMI classes of Hyper-V, through PowerShell processes that stay
-open. The PowerShell module of Hyper-V is not used: it is an optional feature,
-takes seconds to load, and caches objects for the life of a process, so it shows
-old data, for example no snapshots right after one was created. Values are passed
-as JSON, never as text of a script.
+vmkit calls the WMI classes of Hyper-V through COM (`internal/wmi`), and reads the
+event log through `wevtapi.dll`. It starts no PowerShell on the host, which may be
+blocked or restricted there by a policy. The key for a virtual TPM comes from
+WMI, too (`root\Microsoft\Windows\Hgs`); the cmdlets for it only wrap these classes.
+
+Every call makes its own connection. That takes 2 ms, and there is no state to
+get old or to repair after the WMI service restarted.
+
+Calls end with their context even if Hyper-V hangs. On Windows 10, the first
+machine after Hyper-V was enabled can take minutes to create, because its
+management service is busy (seen in 22H2 inside a machine): use a long limit.
 
 ## QEMU
 

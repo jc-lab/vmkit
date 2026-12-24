@@ -5,13 +5,16 @@ package hyperv
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
 	"time"
 
 	"github.com/jc-lab/vmkit/agent"
+	"github.com/jc-lab/vmkit/internal/wmi"
 	"github.com/jc-lab/vmkit/vm"
+	"golang.org/x/sys/windows"
 )
 
 // TestMachine creates and deletes a machine. It needs administrator rights,
@@ -64,7 +67,16 @@ func TestMachine(t *testing.T) {
 	if err != nil || len(ds) != 2 || ds[0].Kind != vm.Disk || ds[1].Kind != vm.CDROM {
 		t.Fatalf("drives %+v, %v", ds, err)
 	}
-	check("boot order", m.SetBootOrder(ctx, ds[1].ID))
+	for _, d := range []vm.Drive{ds[0], ds[1]} {
+		check("boot order", m.SetBootOrder(ctx, d.ID))
+		check("boot order", m.with(ctx, anyway, "read", func(t2 target) error {
+			f, err := findDrive(t2.set, d.ID)
+			if o := t2.set.Strings("BootSourceOrder"); err == nil && (len(o) < 2 || instanceID(o[0]) != f.dev.String("InstanceID")+`\B`) {
+				t.Errorf("%s is not first: %v", d.ID, o)
+			}
+			return err
+		}))
+	}
 	for _, n := range []string{"one", "two"} {
 		_, err = m.CreateSnapshot(ctx, n)
 		check("snapshot", err)
@@ -76,6 +88,9 @@ func TestMachine(t *testing.T) {
 	}
 	if len(sn) == 2 && (len(sn[0].Disks) != 1 || len(sn[1].Disks) != 1 || sn[0].Disks[0] == sn[1].Disks[0]) {
 		t.Errorf("disks of the snapshots: %+v", sn)
+	}
+	if err := m.RevertSnapshot(ctx, "none"); !errors.Is(err, vm.ErrNotFound) {
+		t.Errorf("revert to a missing snapshot: %v", err)
 	}
 	if m.RenameSnapshot(ctx, "two", "ONE") == nil {
 		t.Error("two snapshots got the same name")
@@ -114,8 +129,11 @@ func TestMachine(t *testing.T) {
 	if small != nil && small.Bounds().Dx() != 320 {
 		t.Errorf("thumbnail %v", small.Bounds())
 	}
-	_, err = m.Restarts(ctx, start)
-	check("restarts", err)
+	info, err := m.GuestInfo(ctx)
+	t.Logf("guest information %v, %v", info, err)
+	if n, err := m.Restarts(ctx, start); err != nil || n != 0 {
+		t.Errorf("restarts %d, %v", n, err)
+	}
 	_, err = m.Events(ctx, start.Add(-time.Hour), time.Now())
 	check("events", err)
 	check("eject", m.DetachDrive(ctx, ds[1].ID))
@@ -192,4 +210,95 @@ func TestGeneration1(t *testing.T) {
 	if d, err = m.AttachDrive(ctx, vm.DriveSpec{Kind: vm.CDROM, Path: iso}); err != nil || d.ID != "ide:1:0" {
 		t.Errorf("insert %+v, %v", d, err)
 	}
+}
+
+// TestKeyProtector makes a guardian, as on a computer where Hyper-V has none.
+func TestKeyProtector(t *testing.T) {
+	if os.Getenv("VMKIT_TEST_HYPERV") == "" {
+		t.Skip("VMKIT_TEST_HYPERV is not set")
+	}
+	ctx := context.Background()
+	name := fmt.Sprintf("vmkit-test-%d", time.Now().UnixNano())
+	defer func() {
+		err := wmi.Do(ctx, `root\Microsoft\Windows\Hgs`, func(c *wmi.Conn) error {
+			o, err := c.Get("MSFT_HgsGuardian")
+			if err == nil {
+				_, err = o.Call("Remove", map[string]any{"Name": name})
+			}
+			return err
+		})
+		if err != nil {
+			t.Errorf("remove %s: %v", name, err)
+		}
+	}()
+	for _, what := range []string{"new", "existing"} {
+		if k, err := keyProtector(ctx, name); err != nil || len(k) < 1000 {
+			t.Errorf("%s guardian: %d bytes, %v", what, len(k), err)
+		}
+	}
+}
+
+// TestEvents compares with what the logs have without a filter for a machine.
+func TestEvents(t *testing.T) {
+	l, err := readEvents(context.Background(), []string{workerLog, managementLog}, "*[System[TimeCreated[@SystemTime>='"+eventTime(time.Now().Add(-240*time.Hour))+"']]]", "")
+	if errors.Is(err, windows.ERROR_EVT_CHANNEL_NOT_FOUND) {
+		t.Skip("there are no logs of Hyper-V")
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i, e := range l {
+		if e.message == "" || e.message == e.xml || e.System.EventID == 0 || e.System.TimeCreated.SystemTime.IsZero() {
+			t.Fatalf("%+v", e)
+		}
+		if i == len(l)-1 {
+			t.Logf("%d events, the last: %d %s %s", len(l), e.System.EventID, e.System.TimeCreated.SystemTime, e.message)
+		}
+	}
+}
+
+func TestParseTime(t *testing.T) {
+	got, err := parseTime("20261224150405.123456+540")
+	if want := time.Date(2026, 12, 24, 6, 4, 5, 123456000, time.UTC); err != nil || !got.Equal(want) {
+		t.Errorf("%v, %v", got, err)
+	}
+	if _, err := parseTime("x"); err == nil {
+		t.Error("a wrong time was accepted")
+	}
+}
+
+// TestCancelledCreate must leave nothing, whenever the context ends.
+func TestCancelledCreate(t *testing.T) {
+	base := os.Getenv("VMKIT_TEST_HYPERV")
+	if base == "" {
+		t.Skip("VMKIT_TEST_HYPERV is not set")
+	}
+	h, err := New(Config{StorageDir: base})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := vm.Spec{Name: "vmkit-test-cancel", MemoryMB: 512, TPM: true, Drives: []vm.DriveSpec{{Kind: vm.Disk, Size: 1 << 30}}}
+	stopped := 0
+	for d := 150 * time.Millisecond; d < 1500*time.Millisecond; d += 150 * time.Millisecond {
+		ctx, cancel := context.WithTimeout(context.Background(), d)
+		m, err := h.Create(ctx, s)
+		cancel()
+		if err == nil {
+			if err := m.Delete(context.Background(), true); err != nil {
+				t.Fatal(err)
+			}
+			continue
+		}
+		stopped++
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Errorf("after %s: %v", d, err)
+		}
+		if _, err := h.Get(context.Background(), s.Name); !errors.Is(err, vm.ErrNotFound) {
+			t.Fatalf("after %s a machine is left: %v", d, err)
+		}
+		if l, _ := filepath.Glob(filepath.Join(base, s.Name, "*.vhdx")); len(l) > 0 {
+			t.Fatalf("after %s: %v left", d, l)
+		}
+	}
+	t.Logf("cancelled %d times", stopped)
 }
