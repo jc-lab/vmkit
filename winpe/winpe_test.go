@@ -45,7 +45,7 @@ func TestBuild(t *testing.T) {
 	if err != nil || !strings.Contains(string(ini), "vmkit-agent.exe, pe") {
 		t.Errorf("winpeshl.ini = %q, %v", ini, err)
 	}
-	if o.VirtioISO != "" && !img.Exists("vmkit/drivers/vioserial/vioser.inf") {
+	if o.VirtioISO != "" && !img.Exists("vmkit/drivers/00-vioserial/vioser.inf") {
 		t.Error("vioserial is missing")
 	}
 }

@@ -84,3 +84,59 @@ func TestDialTimeout(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+// TestRestartedGuest checks that the host learns that the guest has forgotten
+// its session.
+func TestRestartedGuest(t *testing.T) {
+	host, guest := net.Pipe()
+	defer guest.Close()
+	first := make(chan struct{})
+	pr, pw := io.Pipe()
+	go io.Copy(pw, guest)
+	go Serve(struct {
+		io.Reader
+		io.WriteCloser
+	}{pr, guest}, func(*Session) { close(first) })
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	s, err := Dial(ctx, host)
+	if err != nil {
+		t.Fatal(err)
+	}
+	<-first
+	// The same pipe, read by a new agent.
+	pr2, pw2 := io.Pipe()
+	pr.CloseWithError(io.EOF)
+	go func() {
+		b := make([]byte, 4096)
+		for {
+			n, err := guest.Read(b)
+			if err != nil {
+				return
+			}
+			pw2.Write(b[:n])
+		}
+	}()
+	go Serve(struct {
+		io.Reader
+		io.WriteCloser
+	}{pr2, guest}, func(*Session) { t.Error("a session started") })
+	done := make(chan error, 1)
+	go func() {
+		_, err := s.Read(make([]byte, 1))
+		done <- err
+	}()
+	for {
+		s.Write([]byte("hello"))
+		select {
+		case err := <-done:
+			if err == nil {
+				t.Error("no error")
+			}
+			return
+		case <-ctx.Done():
+			t.Fatal("the session did not end")
+		case <-time.After(20 * time.Millisecond):
+		}
+	}
+}

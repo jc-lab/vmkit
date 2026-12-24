@@ -48,7 +48,8 @@ type Options struct {
 }
 
 // DefaultVirtioDrivers are the drivers which PE needs in a QEMU guest: the
-// agent's channels, disks and the network.
+// agent's channels, disks and the network. PE loads them in this order, so
+// the host can connect early.
 var DefaultVirtioDrivers = []string{"vioserial", "viosock", "viostor", "vioscsi", "NetKVM"}
 
 const driverDir = "vmkit/drivers/"
@@ -226,7 +227,8 @@ func (o *Options) changes(arch string, build int) ([]wim.Change, error) {
 	return cs, nil
 }
 
-// DriverFile is a file of a driver package: Name is "driver/file".
+// DriverFile is a file of a driver package: Name is "NN-driver/file", numbered
+// in the order in which the drivers were asked for.
 type DriverFile struct {
 	Name string
 	Data []byte
@@ -245,7 +247,7 @@ func VirtioDrivers(isoPath, arch string, build int, names []string) ([]DriverFil
 		oses = []string{"w11", "w10"}
 	}
 	var out []DriverFile
-	for _, n := range names {
+	for i, n := range names {
 		found := false
 		for _, osName := range oses {
 			dir := path.Join(n, osName, arch)
@@ -263,7 +265,7 @@ func VirtioDrivers(isoPath, arch string, build int, names []string) ([]DriverFil
 				if err != nil {
 					return nil, err
 				}
-				out = append(out, DriverFile{Name: n + "/" + e.Name(), Data: data})
+				out = append(out, DriverFile{Name: fmt.Sprintf("%02d-%s/%s", i, n, e.Name()), Data: data})
 			}
 			break
 		}

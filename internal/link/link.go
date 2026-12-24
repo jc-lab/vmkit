@@ -299,6 +299,10 @@ func Serve(rw io.ReadWriteCloser, handle func(*Session)) error {
 		case typeData:
 			if cur != nil && cur.id == f.session {
 				cur.deliver(f.payload)
+			} else if err := ch.send(frame{typ: typeFin, session: f.session}); err != nil {
+				// The session began before this guest did: tell the host, which
+				// cannot see a restart through a serial port.
+				return err
 			}
 		case typeFin:
 			if cur != nil && cur.id == f.session {

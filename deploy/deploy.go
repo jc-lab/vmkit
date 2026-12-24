@@ -195,9 +195,13 @@ assign letter=W
 create partition primary
 format quick fs=ntfs label=Recovery
 assign letter=R
-set id=de94bba4-06d1-4d4d-a16a-bfd50179d6ac
-gpt attributes=0x8000000000000001
 `, disk), "\n", "\r\n")
+}
+
+// hideRecovery gives the recovery partition its type. The volume vanishes for
+// a moment and may lose its letter, so this comes last.
+func hideRecovery(disk int) string {
+	return fmt.Sprintf("select disk %d\r\nselect partition 4\r\nset id=de94bba4-06d1-4d4d-a16a-bfd50179d6ac\r\ngpt attributes=0x8000000000000001\r\n", disk)
 }
 
 func (o *Options) apply(ctx context.Context, pe *winpe.Session, img wim.ImageInfo, drivers []winpe.DriverFile, unattend []byte, kind transport.Kind) error {
@@ -240,6 +244,12 @@ func (o *Options) apply(ctx context.Context, pe *winpe.Session, img wim.ImageInf
 		return err
 	}
 	if err := recovery(ctx, pe, run); err != nil {
+		return err
+	}
+	if err := pe.PutBytes(ctx, []byte(hideRecovery(o.Disk)), peWork+"recovery.txt"); err != nil {
+		return err
+	}
+	if err := run("diskpart.exe", "/s", peWork+"recovery.txt"); err != nil {
 		return err
 	}
 

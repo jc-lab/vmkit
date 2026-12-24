@@ -239,7 +239,9 @@ func muxConfig() *yamux.Config {
 	c := yamux.DefaultConfig()
 	c.LogOutput = io.Discard
 	c.KeepAliveInterval = 15 * time.Second
-	c.ConnectionWriteTimeout = 60 * time.Second
+	// Also the time to wait for an answer to a keepalive. A busy guest may
+	// stand still for a while, and that must not end its commands.
+	c.ConnectionWriteTimeout = 5 * time.Minute
 	c.MaxStreamWindowSize = 4 << 20
 	c.StreamCloseTimeout = 0
 	return c
