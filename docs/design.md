@@ -37,6 +37,9 @@ killed, the guest notices at the next connection that it cannot write, leaves th
 lost write alone and goes on with the same open file. This takes about 3 seconds.
 Each lost write occupies one of the 128 entries of the driver's queue until the
 guest restarts, and the agent's process cannot end completely before that.
+A shutdown through ACPI may not be enough: with fast startup, Windows saves the
+state of its drivers and brings it back. A restart, `vmkit stop` with a working
+agent, or `vmkit stop --force` is.
 
 Commands run in a job object. When the client goes away, the command and its
 children are stopped.
